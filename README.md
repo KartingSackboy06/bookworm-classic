@@ -1,4 +1,4 @@
-# Bookworm Classic
+# Bookworm Classic | PlayStation Vita Edition
 A PlayStation Vita port of Bookworm Classic.  
 Not affiliated with PopCap, EA or Sony.
 
