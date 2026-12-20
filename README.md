@@ -45,7 +45,7 @@ Current language options include English, Spanish, French, German, Italian, Swed
 - If the game shows a message asking you to copy your assets, the assets folder is either missing or misplaced.
 - If the game closes without a message, check that you have the correct plug-ins installed.
 - `ux0:data/bookworm-classic/log.txt` is rewritten on every run. This can provide helpful data if the game isn't working on your system for whatever reason. Build with `BOOKWORM_DEBUG=ON` for more advanced GPU tracking and a memory/fps heartbeat.
-- For a fresh restart, delete the `ux0:data/bookworm-classic/save/` folder.
+- For a fresh restart, delete the `ux0:data/bookworm-classic/save` folder.
 
 ### Build Information
 Requires Docker. From the Bookworm-Classic GitHub folder:
