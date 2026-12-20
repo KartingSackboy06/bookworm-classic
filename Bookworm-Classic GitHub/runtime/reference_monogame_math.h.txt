@@ -1,0 +1,384 @@
+// monogame_math.h - C++ stand-ins for the MonoGame/XNA math types the Zuma code uses.  v0.1
+// Global namespace, header-only, no dependency on MonoGame. Needs runtime/cs_runtime.h (v0.3 or later).
+// Why global: the translator emits unresolved MonoGame types by bare name (Vector2, Matrix, ...).
+// Conventions follow XNA/MonoGame: row vectors, right-handed, v' = v * M, translation in M41..M43.
+// Not included on purpose: MonoGame's Color (the game has its own Color class; the platform layer
+// will need an xna::Color), Point, Quaternion, Plane, BoundingBox.
+#pragma once
+#include "cs_runtime.h"
+#include <cstring>
+
+struct Matrix;
+
+namespace mgdetail {
+inline int32_t FloatHash(float f) { int32_t b; std::memcpy(&b, &f, 4); return b; }
+// C# hashing is unchecked (wraps); do the arithmetic unsigned so it is not signed-overflow UB in C++
+inline int32_t Mix(int32_t h, int32_t v) { return (int32_t)(((uint32_t)h * 397u) ^ (uint32_t)v); }
+}
+
+// ---------------------------------------------------------------- MathHelper
+struct MathHelper {
+    static constexpr float E = 2.71828183f;
+    static constexpr float Pi = 3.14159274f;
+    static constexpr float PiOver2 = 1.57079637f;
+    static constexpr float PiOver4 = 0.785398185f;
+    static constexpr float TwoPi = 6.28318548f;
+    static float ToRadians(float degrees) { return degrees * 0.0174532924f; }
+    static float ToDegrees(float radians) { return radians * 57.2957764f; }
+    static float Lerp(float a, float b, float t) { return a + (b - a) * t; }
+    // C# has float and int overloads; the common type picks the right one (Clamp(float, int, int) -> float)
+    template <class A, class B, class C>
+    static typename std::common_type<A, B, C>::type Clamp(A value, B lo, C hi) {
+        typedef typename std::common_type<A, B, C>::type R;
+        R v = (R)value;
+        v = ((R)v > (R)hi) ? (R)hi : v;
+        v = ((R)v < (R)lo) ? (R)lo : v;
+        return v;
+    }
+    template <class A, class B>
+    static typename std::common_type<A, B>::type Min(A a, B b) { return cs::Math::Min(a, b); }
+    template <class A, class B>
+    static typename std::common_type<A, B>::type Max(A a, B b) { return cs::Math::Max(a, b); }
+};
+
+// ---------------------------------------------------------------- Vector2
+struct Vector2 {
+    float X = 0.f, Y = 0.f;
+    constexpr Vector2() = default;
+    explicit constexpr Vector2(float v) : X(v), Y(v) {}
+    constexpr Vector2(float x, float y) : X(x), Y(y) {}
+
+    static const Vector2 Zero, One, UnitX, UnitY;
+
+    float LengthSquared() const { return X * X + Y * Y; }
+    float Length() const { return (float)std::sqrt((double)LengthSquared()); }
+    void Normalize() { float k = 1.f / Length(); X *= k; Y *= k; }
+    bool Equals(const Vector2& o) const { return X == o.X && Y == o.Y; }
+    bool Equals(cs::Object* o) const { auto* b = dynamic_cast<cs::Boxed<Vector2>*>(o); return b != nullptr && Equals(b->v); }
+    int32_t GetHashCode() const { return mgdetail::Mix(mgdetail::FloatHash(X), mgdetail::FloatHash(Y)); }
+    cs::String ToString() const { return "{X:" + cs::ToStr(X) + " Y:" + cs::ToStr(Y) + "}"; }
+
+    static Vector2 Add(Vector2 a, Vector2 b) { return Vector2(a.X + b.X, a.Y + b.Y); }
+    static Vector2 Subtract(Vector2 a, Vector2 b) { return Vector2(a.X - b.X, a.Y - b.Y); }
+    static Vector2 Multiply(Vector2 a, Vector2 b) { return Vector2(a.X * b.X, a.Y * b.Y); }
+    static Vector2 Multiply(Vector2 a, float s) { return Vector2(a.X * s, a.Y * s); }
+    static Vector2 Divide(Vector2 a, Vector2 b) { return Vector2(a.X / b.X, a.Y / b.Y); }
+    static Vector2 Divide(Vector2 a, float s) { float k = 1.f / s; return Vector2(a.X * k, a.Y * k); }
+    static Vector2 Negate(Vector2 a) { return Vector2(-a.X, -a.Y); }
+    static float Dot(Vector2 a, Vector2 b) { return a.X * b.X + a.Y * b.Y; }
+    static float DistanceSquared(Vector2 a, Vector2 b) { float dx = a.X - b.X, dy = a.Y - b.Y; return dx * dx + dy * dy; }
+    static float Distance(Vector2 a, Vector2 b) { return (float)std::sqrt((double)DistanceSquared(a, b)); }
+    static Vector2 Normalize(Vector2 a) { a.Normalize(); return a; }
+    static Vector2 Lerp(Vector2 a, Vector2 b, float t) { return Vector2(MathHelper::Lerp(a.X, b.X, t), MathHelper::Lerp(a.Y, b.Y, t)); }
+    static Vector2 Min(Vector2 a, Vector2 b) { return Vector2(a.X < b.X ? a.X : b.X, a.Y < b.Y ? a.Y : b.Y); }
+    static Vector2 Max(Vector2 a, Vector2 b) { return Vector2(a.X > b.X ? a.X : b.X, a.Y > b.Y ? a.Y : b.Y); }
+    static Vector2 Clamp(Vector2 v, Vector2 lo, Vector2 hi) {
+        return Vector2(MathHelper::Clamp(v.X, lo.X, hi.X), MathHelper::Clamp(v.Y, lo.Y, hi.Y));
+    }
+    static Vector2 Reflect(Vector2 v, Vector2 n) { float d = Dot(v, n); return Vector2(v.X - 2.f * n.X * d, v.Y - 2.f * n.Y * d); }
+    static Vector2 Transform(Vector2 position, const Matrix& m);
+    static Vector2 TransformNormal(Vector2 normal, const Matrix& m);
+};
+inline const Vector2 Vector2::Zero(0.f, 0.f);
+inline const Vector2 Vector2::One(1.f, 1.f);
+inline const Vector2 Vector2::UnitX(1.f, 0.f);
+inline const Vector2 Vector2::UnitY(0.f, 1.f);
+inline Vector2 operator+(Vector2 a, Vector2 b) { return Vector2(a.X + b.X, a.Y + b.Y); }
+inline Vector2 operator-(Vector2 a, Vector2 b) { return Vector2(a.X - b.X, a.Y - b.Y); }
+inline Vector2 operator-(Vector2 a) { return Vector2(-a.X, -a.Y); }
+inline Vector2 operator*(Vector2 a, Vector2 b) { return Vector2(a.X * b.X, a.Y * b.Y); }
+inline Vector2 operator*(Vector2 a, float s) { return Vector2(a.X * s, a.Y * s); }
+inline Vector2 operator*(float s, Vector2 a) { return Vector2(a.X * s, a.Y * s); }
+inline Vector2 operator/(Vector2 a, Vector2 b) { return Vector2(a.X / b.X, a.Y / b.Y); }
+inline Vector2 operator/(Vector2 a, float s) { float k = 1.f / s; return Vector2(a.X * k, a.Y * k); }
+inline bool operator==(Vector2 a, Vector2 b) { return a.X == b.X && a.Y == b.Y; }
+inline bool operator!=(Vector2 a, Vector2 b) { return !(a == b); }
+
+// ---------------------------------------------------------------- Vector3
+struct Vector3 {
+    float X = 0.f, Y = 0.f, Z = 0.f;
+    constexpr Vector3() = default;
+    explicit constexpr Vector3(float v) : X(v), Y(v), Z(v) {}
+    constexpr Vector3(float x, float y, float z) : X(x), Y(y), Z(z) {}
+    constexpr Vector3(Vector2 xy, float z) : X(xy.X), Y(xy.Y), Z(z) {}
+
+    static const Vector3 Zero, One, UnitX, UnitY, UnitZ, Up, Down, Right, Left, Forward, Backward;
+
+    float LengthSquared() const { return X * X + Y * Y + Z * Z; }
+    float Length() const { return (float)std::sqrt((double)LengthSquared()); }
+    void Normalize() { float k = 1.f / Length(); X *= k; Y *= k; Z *= k; }
+    bool Equals(const Vector3& o) const { return X == o.X && Y == o.Y && Z == o.Z; }
+    bool Equals(cs::Object* o) const { auto* b = dynamic_cast<cs::Boxed<Vector3>*>(o); return b != nullptr && Equals(b->v); }
+    int32_t GetHashCode() const { return mgdetail::Mix(mgdetail::Mix(mgdetail::FloatHash(X), mgdetail::FloatHash(Y)), mgdetail::FloatHash(Z)); }
+    cs::String ToString() const { return "{X:" + cs::ToStr(X) + " Y:" + cs::ToStr(Y) + " Z:" + cs::ToStr(Z) + "}"; }
+
+    static Vector3 Add(Vector3 a, Vector3 b) { return Vector3(a.X + b.X, a.Y + b.Y, a.Z + b.Z); }
+    static Vector3 Subtract(Vector3 a, Vector3 b) { return Vector3(a.X - b.X, a.Y - b.Y, a.Z - b.Z); }
+    static Vector3 Multiply(Vector3 a, Vector3 b) { return Vector3(a.X * b.X, a.Y * b.Y, a.Z * b.Z); }
+    static Vector3 Multiply(Vector3 a, float s) { return Vector3(a.X * s, a.Y * s, a.Z * s); }
+    static Vector3 Divide(Vector3 a, Vector3 b) { return Vector3(a.X / b.X, a.Y / b.Y, a.Z / b.Z); }
+    static Vector3 Divide(Vector3 a, float s) { float k = 1.f / s; return Vector3(a.X * k, a.Y * k, a.Z * k); }
+    static Vector3 Negate(Vector3 a) { return Vector3(-a.X, -a.Y, -a.Z); }
+    static float Dot(Vector3 a, Vector3 b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
+    static Vector3 Cross(Vector3 a, Vector3 b) {
+        return Vector3(a.Y * b.Z - b.Y * a.Z, -(a.X * b.Z - b.X * a.Z), a.X * b.Y - b.X * a.Y);
+    }
+    static float DistanceSquared(Vector3 a, Vector3 b) { float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z; return dx * dx + dy * dy + dz * dz; }
+    static float Distance(Vector3 a, Vector3 b) { return (float)std::sqrt((double)DistanceSquared(a, b)); }
+    static Vector3 Normalize(Vector3 a) { a.Normalize(); return a; }
+    static Vector3 Lerp(Vector3 a, Vector3 b, float t) {
+        return Vector3(MathHelper::Lerp(a.X, b.X, t), MathHelper::Lerp(a.Y, b.Y, t), MathHelper::Lerp(a.Z, b.Z, t));
+    }
+    static Vector3 Min(Vector3 a, Vector3 b) { return Vector3(a.X < b.X ? a.X : b.X, a.Y < b.Y ? a.Y : b.Y, a.Z < b.Z ? a.Z : b.Z); }
+    static Vector3 Max(Vector3 a, Vector3 b) { return Vector3(a.X > b.X ? a.X : b.X, a.Y > b.Y ? a.Y : b.Y, a.Z > b.Z ? a.Z : b.Z); }
+    static Vector3 Clamp(Vector3 v, Vector3 lo, Vector3 hi) {
+        return Vector3(MathHelper::Clamp(v.X, lo.X, hi.X), MathHelper::Clamp(v.Y, lo.Y, hi.Y), MathHelper::Clamp(v.Z, lo.Z, hi.Z));
+    }
+    static Vector3 Reflect(Vector3 v, Vector3 n) {
+        float d = Dot(v, n);
+        return Vector3(v.X - 2.f * n.X * d, v.Y - 2.f * n.Y * d, v.Z - 2.f * n.Z * d);
+    }
+    static Vector3 Transform(Vector3 position, const Matrix& m);
+    static Vector3 TransformNormal(Vector3 normal, const Matrix& m);
+};
+inline const Vector3 Vector3::Zero(0.f, 0.f, 0.f);
+inline const Vector3 Vector3::One(1.f, 1.f, 1.f);
+inline const Vector3 Vector3::UnitX(1.f, 0.f, 0.f);
+inline const Vector3 Vector3::UnitY(0.f, 1.f, 0.f);
+inline const Vector3 Vector3::UnitZ(0.f, 0.f, 1.f);
+inline const Vector3 Vector3::Up(0.f, 1.f, 0.f);
+inline const Vector3 Vector3::Down(0.f, -1.f, 0.f);
+inline const Vector3 Vector3::Right(1.f, 0.f, 0.f);
+inline const Vector3 Vector3::Left(-1.f, 0.f, 0.f);
+inline const Vector3 Vector3::Forward(0.f, 0.f, -1.f);
+inline const Vector3 Vector3::Backward(0.f, 0.f, 1.f);
+inline Vector3 operator+(Vector3 a, Vector3 b) { return Vector3(a.X + b.X, a.Y + b.Y, a.Z + b.Z); }
+inline Vector3 operator-(Vector3 a, Vector3 b) { return Vector3(a.X - b.X, a.Y - b.Y, a.Z - b.Z); }
+inline Vector3 operator-(Vector3 a) { return Vector3(-a.X, -a.Y, -a.Z); }
+inline Vector3 operator*(Vector3 a, Vector3 b) { return Vector3(a.X * b.X, a.Y * b.Y, a.Z * b.Z); }
+inline Vector3 operator*(Vector3 a, float s) { return Vector3(a.X * s, a.Y * s, a.Z * s); }
+inline Vector3 operator*(float s, Vector3 a) { return Vector3(a.X * s, a.Y * s, a.Z * s); }
+inline Vector3 operator/(Vector3 a, Vector3 b) { return Vector3(a.X / b.X, a.Y / b.Y, a.Z / b.Z); }
+inline Vector3 operator/(Vector3 a, float s) { float k = 1.f / s; return Vector3(a.X * k, a.Y * k, a.Z * k); }
+inline bool operator==(Vector3 a, Vector3 b) { return a.X == b.X && a.Y == b.Y && a.Z == b.Z; }
+inline bool operator!=(Vector3 a, Vector3 b) { return !(a == b); }
+
+// ---------------------------------------------------------------- Vector4
+struct Vector4 {
+    float X = 0.f, Y = 0.f, Z = 0.f, W = 0.f;
+    constexpr Vector4() = default;
+    explicit constexpr Vector4(float v) : X(v), Y(v), Z(v), W(v) {}
+    constexpr Vector4(float x, float y, float z, float w) : X(x), Y(y), Z(z), W(w) {}
+    constexpr Vector4(Vector3 xyz, float w) : X(xyz.X), Y(xyz.Y), Z(xyz.Z), W(w) {}
+
+    static const Vector4 Zero, One;
+
+    float LengthSquared() const { return X * X + Y * Y + Z * Z + W * W; }
+    float Length() const { return (float)std::sqrt((double)LengthSquared()); }
+    bool Equals(const Vector4& o) const { return X == o.X && Y == o.Y && Z == o.Z && W == o.W; }
+    bool Equals(cs::Object* o) const { auto* b = dynamic_cast<cs::Boxed<Vector4>*>(o); return b != nullptr && Equals(b->v); }
+    int32_t GetHashCode() const { return mgdetail::Mix(mgdetail::Mix(mgdetail::Mix(mgdetail::FloatHash(X), mgdetail::FloatHash(Y)), mgdetail::FloatHash(Z)), mgdetail::FloatHash(W)); }
+    static float Dot(Vector4 a, Vector4 b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W; }
+    static Vector4 Lerp(Vector4 a, Vector4 b, float t) {
+        return Vector4(MathHelper::Lerp(a.X, b.X, t), MathHelper::Lerp(a.Y, b.Y, t), MathHelper::Lerp(a.Z, b.Z, t), MathHelper::Lerp(a.W, b.W, t));
+    }
+};
+inline const Vector4 Vector4::Zero(0.f, 0.f, 0.f, 0.f);
+inline const Vector4 Vector4::One(1.f, 1.f, 1.f, 1.f);
+inline Vector4 operator+(Vector4 a, Vector4 b) { return Vector4(a.X + b.X, a.Y + b.Y, a.Z + b.Z, a.W + b.W); }
+inline Vector4 operator-(Vector4 a, Vector4 b) { return Vector4(a.X - b.X, a.Y - b.Y, a.Z - b.Z, a.W - b.W); }
+inline Vector4 operator*(Vector4 a, float s) { return Vector4(a.X * s, a.Y * s, a.Z * s, a.W * s); }
+inline Vector4 operator*(float s, Vector4 a) { return Vector4(a.X * s, a.Y * s, a.Z * s, a.W * s); }
+inline bool operator==(Vector4 a, Vector4 b) { return a.Equals(b); }
+inline bool operator!=(Vector4 a, Vector4 b) { return !a.Equals(b); }
+
+// ---------------------------------------------------------------- Matrix (row-major, row vectors)
+struct Matrix {
+    float M11 = 0, M12 = 0, M13 = 0, M14 = 0;
+    float M21 = 0, M22 = 0, M23 = 0, M24 = 0;
+    float M31 = 0, M32 = 0, M33 = 0, M34 = 0;
+    float M41 = 0, M42 = 0, M43 = 0, M44 = 0;
+    Matrix() = default;
+    constexpr Matrix(float m11, float m12, float m13, float m14, float m21, float m22, float m23, float m24,
+           float m31, float m32, float m33, float m34, float m41, float m42, float m43, float m44)
+        : M11(m11), M12(m12), M13(m13), M14(m14), M21(m21), M22(m22), M23(m23), M24(m24),
+          M31(m31), M32(m32), M33(m33), M34(m34), M41(m41), M42(m42), M43(m43), M44(m44) {}
+
+    static const Matrix Identity;
+
+    bool Equals(const Matrix& o) const { return std::memcmp(this, &o, sizeof(Matrix)) == 0 || (
+        M11 == o.M11 && M12 == o.M12 && M13 == o.M13 && M14 == o.M14 && M21 == o.M21 && M22 == o.M22 && M23 == o.M23 && M24 == o.M24 &&
+        M31 == o.M31 && M32 == o.M32 && M33 == o.M33 && M34 == o.M34 && M41 == o.M41 && M42 == o.M42 && M43 == o.M43 && M44 == o.M44); }
+    bool Equals(cs::Object* o) const { auto* b = dynamic_cast<cs::Boxed<Matrix>*>(o); return b != nullptr && Equals(b->v); }
+    int32_t GetHashCode() const {
+        int32_t h = 0; const float* p = &M11;
+        for (int i = 0; i < 16; i++) h = mgdetail::Mix(h, mgdetail::FloatHash(p[i]));
+        return h;
+    }
+
+    static Matrix Multiply(const Matrix& a, const Matrix& b) {
+        Matrix r;
+        r.M11 = a.M11 * b.M11 + a.M12 * b.M21 + a.M13 * b.M31 + a.M14 * b.M41;
+        r.M12 = a.M11 * b.M12 + a.M12 * b.M22 + a.M13 * b.M32 + a.M14 * b.M42;
+        r.M13 = a.M11 * b.M13 + a.M12 * b.M23 + a.M13 * b.M33 + a.M14 * b.M43;
+        r.M14 = a.M11 * b.M14 + a.M12 * b.M24 + a.M13 * b.M34 + a.M14 * b.M44;
+        r.M21 = a.M21 * b.M11 + a.M22 * b.M21 + a.M23 * b.M31 + a.M24 * b.M41;
+        r.M22 = a.M21 * b.M12 + a.M22 * b.M22 + a.M23 * b.M32 + a.M24 * b.M42;
+        r.M23 = a.M21 * b.M13 + a.M22 * b.M23 + a.M23 * b.M33 + a.M24 * b.M43;
+        r.M24 = a.M21 * b.M14 + a.M22 * b.M24 + a.M23 * b.M34 + a.M24 * b.M44;
+        r.M31 = a.M31 * b.M11 + a.M32 * b.M21 + a.M33 * b.M31 + a.M34 * b.M41;
+        r.M32 = a.M31 * b.M12 + a.M32 * b.M22 + a.M33 * b.M32 + a.M34 * b.M42;
+        r.M33 = a.M31 * b.M13 + a.M32 * b.M23 + a.M33 * b.M33 + a.M34 * b.M43;
+        r.M34 = a.M31 * b.M14 + a.M32 * b.M24 + a.M33 * b.M34 + a.M34 * b.M44;
+        r.M41 = a.M41 * b.M11 + a.M42 * b.M21 + a.M43 * b.M31 + a.M44 * b.M41;
+        r.M42 = a.M41 * b.M12 + a.M42 * b.M22 + a.M43 * b.M32 + a.M44 * b.M42;
+        r.M43 = a.M41 * b.M13 + a.M42 * b.M23 + a.M43 * b.M33 + a.M44 * b.M43;
+        r.M44 = a.M41 * b.M14 + a.M42 * b.M24 + a.M43 * b.M34 + a.M44 * b.M44;
+        return r;
+    }
+    static Matrix Multiply(const Matrix& a, float s) {
+        return Matrix(a.M11 * s, a.M12 * s, a.M13 * s, a.M14 * s, a.M21 * s, a.M22 * s, a.M23 * s, a.M24 * s,
+                      a.M31 * s, a.M32 * s, a.M33 * s, a.M34 * s, a.M41 * s, a.M42 * s, a.M43 * s, a.M44 * s);
+    }
+    static Matrix Add(const Matrix& a, const Matrix& b) {
+        return Matrix(a.M11 + b.M11, a.M12 + b.M12, a.M13 + b.M13, a.M14 + b.M14, a.M21 + b.M21, a.M22 + b.M22, a.M23 + b.M23, a.M24 + b.M24,
+                      a.M31 + b.M31, a.M32 + b.M32, a.M33 + b.M33, a.M34 + b.M34, a.M41 + b.M41, a.M42 + b.M42, a.M43 + b.M43, a.M44 + b.M44);
+    }
+    static Matrix Subtract(const Matrix& a, const Matrix& b) {
+        return Matrix(a.M11 - b.M11, a.M12 - b.M12, a.M13 - b.M13, a.M14 - b.M14, a.M21 - b.M21, a.M22 - b.M22, a.M23 - b.M23, a.M24 - b.M24,
+                      a.M31 - b.M31, a.M32 - b.M32, a.M33 - b.M33, a.M34 - b.M34, a.M41 - b.M41, a.M42 - b.M42, a.M43 - b.M43, a.M44 - b.M44);
+    }
+    static Matrix Transpose(const Matrix& a) {
+        return Matrix(a.M11, a.M21, a.M31, a.M41, a.M12, a.M22, a.M32, a.M42, a.M13, a.M23, a.M33, a.M43, a.M14, a.M24, a.M34, a.M44);
+    }
+    float Determinant() const {
+        float c1 = M33 * M44 - M34 * M43, c2 = M32 * M44 - M34 * M42, c3 = M32 * M43 - M33 * M42;
+        float c4 = M31 * M44 - M34 * M41, c5 = M31 * M43 - M33 * M41, c6 = M31 * M42 - M32 * M41;
+        return M11 * (M22 * c1 - M23 * c2 + M24 * c3) - M12 * (M21 * c1 - M23 * c4 + M24 * c5)
+             + M13 * (M21 * c2 - M22 * c4 + M24 * c6) - M14 * (M21 * c3 - M22 * c5 + M23 * c6);
+    }
+    static Matrix Invert(const Matrix& m) {
+        // cofactor expansion; a singular matrix yields non-finite values, as in MonoGame
+        const float* a = &m.M11;
+        float inv[16];
+        inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+        inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+        inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+        inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+        inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+        inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+        inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+        inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+        inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+        inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+        inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+        inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+        inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+        inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+        inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+        inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+        float det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+        float k = 1.f / det;
+        Matrix r; float* o = &r.M11;
+        for (int i = 0; i < 16; i++) o[i] = inv[i] * k;
+        return r;
+    }
+
+    static Matrix CreateTranslation(float x, float y, float z) {
+        Matrix r = Identity; r.M41 = x; r.M42 = y; r.M43 = z; return r;
+    }
+    static Matrix CreateTranslation(Vector3 v) { return CreateTranslation(v.X, v.Y, v.Z); }
+    static Matrix CreateScale(float x, float y, float z) {
+        Matrix r = Identity; r.M11 = x; r.M22 = y; r.M33 = z; return r;
+    }
+    static Matrix CreateScale(float s) { return CreateScale(s, s, s); }
+    static Matrix CreateScale(Vector3 v) { return CreateScale(v.X, v.Y, v.Z); }
+    static Matrix CreateRotationX(float rad) {
+        Matrix r = Identity; float c = (float)std::cos((double)rad), s = (float)std::sin((double)rad);
+        r.M22 = c; r.M23 = s; r.M32 = -s; r.M33 = c; return r;
+    }
+    static Matrix CreateRotationY(float rad) {
+        Matrix r = Identity; float c = (float)std::cos((double)rad), s = (float)std::sin((double)rad);
+        r.M11 = c; r.M13 = -s; r.M31 = s; r.M33 = c; return r;
+    }
+    static Matrix CreateRotationZ(float rad) {
+        Matrix r = Identity; float c = (float)std::cos((double)rad), s = (float)std::sin((double)rad);
+        r.M11 = c; r.M12 = s; r.M21 = -s; r.M22 = c; return r;
+    }
+    static Matrix CreateOrthographicOffCenter(float l, float r_, float b, float t, float zn, float zf) {
+        Matrix m = Identity;
+        m.M11 = 2.f / (r_ - l); m.M22 = 2.f / (t - b); m.M33 = 1.f / (zn - zf);
+        m.M41 = (l + r_) / (l - r_); m.M42 = (t + b) / (b - t); m.M43 = zn / (zn - zf);
+        return m;
+    }
+    static Matrix CreateOrthographic(float w, float h, float zn, float zf) {
+        return CreateOrthographicOffCenter(-w / 2.f, w / 2.f, -h / 2.f, h / 2.f, zn, zf);
+    }
+    static Matrix CreatePerspectiveFieldOfView(float fov, float aspect, float zn, float zf) {
+        float yScale = 1.f / (float)std::tan((double)(fov * 0.5f));
+        float xScale = yScale / aspect;
+        Matrix m;
+        m.M11 = xScale; m.M22 = yScale; m.M33 = zf / (zn - zf); m.M34 = -1.f; m.M43 = zn * zf / (zn - zf);
+        return m;
+    }
+    static Matrix CreateLookAt(Vector3 position, Vector3 target, Vector3 up) {
+        Vector3 vz = Vector3::Normalize(position - target);
+        Vector3 vx = Vector3::Normalize(Vector3::Cross(up, vz));
+        Vector3 vy = Vector3::Cross(vz, vx);
+        Matrix m = Identity;
+        m.M11 = vx.X; m.M12 = vy.X; m.M13 = vz.X;
+        m.M21 = vx.Y; m.M22 = vy.Y; m.M23 = vz.Y;
+        m.M31 = vx.Z; m.M32 = vy.Z; m.M33 = vz.Z;
+        m.M41 = -Vector3::Dot(vx, position); m.M42 = -Vector3::Dot(vy, position); m.M43 = -Vector3::Dot(vz, position);
+        return m;
+    }
+};
+inline const Matrix Matrix::Identity(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+inline Matrix operator*(const Matrix& a, const Matrix& b) { return Matrix::Multiply(a, b); }
+inline Matrix operator*(const Matrix& a, float s) { return Matrix::Multiply(a, s); }
+inline Matrix operator+(const Matrix& a, const Matrix& b) { return Matrix::Add(a, b); }
+inline Matrix operator-(const Matrix& a, const Matrix& b) { return Matrix::Subtract(a, b); }
+inline bool operator==(const Matrix& a, const Matrix& b) { return a.Equals(b); }
+inline bool operator!=(const Matrix& a, const Matrix& b) { return !a.Equals(b); }
+
+inline Vector2 Vector2::Transform(Vector2 p, const Matrix& m) {
+    return Vector2(p.X * m.M11 + p.Y * m.M21 + m.M41, p.X * m.M12 + p.Y * m.M22 + m.M42);
+}
+inline Vector2 Vector2::TransformNormal(Vector2 n, const Matrix& m) {
+    return Vector2(n.X * m.M11 + n.Y * m.M21, n.X * m.M12 + n.Y * m.M22);
+}
+inline Vector3 Vector3::Transform(Vector3 p, const Matrix& m) {
+    return Vector3(p.X * m.M11 + p.Y * m.M21 + p.Z * m.M31 + m.M41,
+                   p.X * m.M12 + p.Y * m.M22 + p.Z * m.M32 + m.M42,
+                   p.X * m.M13 + p.Y * m.M23 + p.Z * m.M33 + m.M43);
+}
+inline Vector3 Vector3::TransformNormal(Vector3 n, const Matrix& m) {
+    return Vector3(n.X * m.M11 + n.Y * m.M21 + n.Z * m.M31,
+                   n.X * m.M12 + n.Y * m.M22 + n.Z * m.M32,
+                   n.X * m.M13 + n.Y * m.M23 + n.Z * m.M33);
+}
+
+// ---------------------------------------------------------------- Rectangle
+// XNA's Left/Right/Top/Bottom/Center are properties. The translator emits member access on MonoGame types as a
+// plain field, so hand-written platform code calls these as methods: r.Left(), r.Right(), ...
+struct Rectangle {
+    int32_t X = 0, Y = 0, Width = 0, Height = 0;
+    constexpr Rectangle() = default;
+    constexpr Rectangle(int32_t x, int32_t y, int32_t w, int32_t h) : X(x), Y(y), Width(w), Height(h) {}
+    static const Rectangle Empty;
+    int32_t Left() const { return X; }
+    int32_t Right() const { return X + Width; }
+    int32_t Top() const { return Y; }
+    int32_t Bottom() const { return Y + Height; }
+    bool IsEmpty() const { return Width == 0 && Height == 0 && X == 0 && Y == 0; }
+    bool Contains(int32_t x, int32_t y) const { return X <= x && x < X + Width && Y <= y && y < Y + Height; }
+    bool Intersects(const Rectangle& o) const { return o.Left() < Right() && Left() < o.Right() && o.Top() < Bottom() && Top() < o.Bottom(); }
+    void Offset(int32_t dx, int32_t dy) { X += dx; Y += dy; }
+    void Inflate(int32_t h, int32_t v) { X -= h; Y -= v; Width += h * 2; Height += v * 2; }
+    bool Equals(const Rectangle& o) const { return X == o.X && Y == o.Y && Width == o.Width && Height == o.Height; }
+    bool Equals(cs::Object* o) const { auto* b = dynamic_cast<cs::Boxed<Rectangle>*>(o); return b != nullptr && Equals(b->v); }
+    int32_t GetHashCode() const { return (int32_t)((uint32_t)X ^ ((uint32_t)Y << 8) ^ ((uint32_t)Width << 16) ^ ((uint32_t)Height << 24)); }
+};
+inline const Rectangle Rectangle::Empty(0, 0, 0, 0);
+inline bool operator==(const Rectangle& a, const Rectangle& b) { return a.Equals(b); }
+inline bool operator!=(const Rectangle& a, const Rectangle& b) { return !a.Equals(b); }

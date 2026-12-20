@@ -1,0 +1,8 @@
+MainActivity
+MainActivity_HardwareBackInvokedCallback
+AppApplication
+StorageFile
+WebBrowserTask
+SexyFramework_src_SexyFrameworkAndroid_Resource
+ZumasRevengeWin_src_ZumasRevengeAndroid_Resource
+GamerServicesComponent

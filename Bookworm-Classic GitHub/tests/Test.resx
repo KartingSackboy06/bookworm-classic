@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <data name="HELLO" xml:space="preserve"><value>Hello "World" \ back</value></data>
+  <data name="TRI" xml:space="preserve"><value>what??=is?? this</value></data>
+  <data name="MULTI" xml:space="preserve"><value>line1
+line2</value></data>
+  <data name="EMPTY" xml:space="preserve"><value></value></data>
+  <data name="ACC" xml:space="preserve"><value>caf&#233; &#8482; &amp; &lt;b&gt;</value></data>
+  <data name="ONLY_NEUTRAL" xml:space="preserve"><value>neutral only</value></data>
+  <data name="aLower" xml:space="preserve"><value>lowercase sorts after uppercase</value></data>
+  <data name="BIN" type="System.Byte[], mscorlib" mimetype="application/x-microsoft.net.object.bytearray.base64"><value>AAAA</value></data>
+</root>

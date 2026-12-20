@@ -1,0 +1,31 @@
+# stem|namespace|group|what the VitaGL/platform layer must provide
+# Only MonoGame/XNA/Android/WP7 files that will be replaced by the Vita platform layer. Excluded from the compile check (tools/compile_check.sh).
+BaseXNARenderDevice|SexyFramework.Drivers.Graphics|Graphics|Render device: GraphicsDevice, SpriteBatch, BasicEffect/AlphaTestEffect, vertex/index buffers -> VitaGL (vglBegin/vglVertexPointer or vgl* arrays)
+BaseXNAStateManager|SexyFramework.Drivers.Graphics|Graphics|Blend/depth/stencil/cull state cache -> glEnable/glBlendFunc/glDepthFunc etc.
+XNAGraphicsDriver|SexyFramework.Drivers.Graphics|Graphics|GraphicsDeviceManager, back buffer, Viewport, display mode -> vglInit + EGL-less window setup
+XNATextureData|SexyFramework.Drivers.Graphics|Graphics|Texture2D/RenderTarget2D wrapper -> GL textures, FBOs; DXT/premultiplied-alpha handling
+XNATextureDataPiece|SexyFramework.Drivers.Graphics|Graphics|Texture tile pieces of XNATextureData
+XNAVertex|SexyFramework.Drivers.Graphics|Graphics|VertexPositionColorTexture/VertexDeclaration layout -> GL vertex arrays
+WP7AppDriver|SexyFramework.Drivers.App|App|Windows Phone app driver: ContentManager, window, lifecycle -> Vita app/main loop
+WP7ContentManager|SexyFramework.Drivers.App|App|XNA ContentManager subclass (Load<T>, xnb) -> Vita XNB loader (platform/)
+XNAFile|SexyFramework.Drivers.File|File|IFile over ContentManager/TitleContainer, ForceLoadObject<T> -> Vita file IO + xnb loader
+XNAFileDriver|SexyFramework.Drivers.File|File|File driver over ContentManager -> Vita (ux0:/data/...) file driver
+StorageFile|SexyFramework.File|File|Android app storage path (Application.Context, AppContext) -> ux0:data/ZumasRevenge
+XSoundEntry|SexyFramework.Sound|Audio|Sound table entry (SoundEffect) -> Vita audio
+XSoundInstance|SexyFramework.Sound|Audio|SoundEffectInstance wrapper -> SceAudio/own mixer voice
+XSoundManager|SexyFramework.Sound|Audio|SoundEffect manager over ContentManager -> Vita audio mixer
+MusicInterface|SexyFramework|Audio|Music interface over ContentManager/Song -> Vita music streaming (ADPCM/OGG decoder)
+ProxyMusicInterface|SexyFramework|Audio|Music proxy using ContentManager -> Vita
+SoundEffectMusicInterface|SexyFramework|Audio|Song/MediaPlayer/MediaQueue/SoundEffect -> Vita music player
+SoundEffectWrapper|SexyFramework|Audio|MediaPlayer/SoundEffect wrapper -> Vita audio
+XNAGamepad|SexyFramework|Input|GamePad/GamePadState/GamePadButtons -> SceCtrl + touch
+GameMain|ZumasRevenge|App|MonoGame Game subclass (Update/Draw/Initialize, GraphicsDeviceManager, TouchPanel) -> Vita main loop calling GameApp
+MainActivity|ZumasRevenge.AndroidHost|Android|Android Activity (window flags, back button, DisplayMetrics) -> not needed on Vita; replace with main()
+AppApplication|ZumasRevenge.AndroidHost|Android|Android Application class -> not needed
+WebBrowserTask|Microsoft.Phone.Tasks|WP7|Windows Phone browser launcher -> no-op / Vita browser stub
+Guide|Microsoft.Xna.Framework.GamerServices|GamerServices|XNA Guide (message boxes, sign-in, Nullable<PlayerIndex>) -> stub / Vita dialog
+GamerServicesComponent|Microsoft.Xna.Framework.GamerServices|GamerServices|IGameComponent base -> stub
+SignedInGamer|Microsoft.Xna.Framework.GamerServices|GamerServices|Xbox Live gamer (leaderboards/achievements) -> offline stub
+SignedInGamerCollection|Microsoft.Xna.Framework.GamerServices|GamerServices|indexer by PlayerIndex -> stub
+SexyFramework_src_SexyFrameworkAndroid_Resource|SexyFrameworkAndroid|Android|Android designer Resource class (resource ids) -> not needed on Vita
+ZumasRevengeWin_src_ZumasRevengeAndroid_Resource|ZumasRevengeAndroid|Android|Android designer Resource class (resource ids) -> not needed on Vita

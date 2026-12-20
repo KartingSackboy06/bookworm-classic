@@ -1,0 +1,2462 @@
+#!/usr/bin/env python3
+"""prep_peggle_src.py <folder with PeggleGame_src, SexyFramework_src, ...> <out folder, e.g. work_src>
+
+Copies the ILSpy output into a work folder and applies the Peggle patches (text replacements, each must match exactly once).
+Run with python3 (standard library only). The ILSpy folders are never modified. Prints 'applied' / 'NOT APPLIED' per patch.
+Left out on purpose: NVorbis_src (replaced by a native stb_vorbis player), PeggleClassic_src (Android host, replaced by the Vita main.cpp),
+VorbisMusicPlayer.cs (uses NVorbis, Threads, DynamicSoundEffectInstance).
+"""
+import os, re, shutil, sys
+
+src_root, out_root = sys.argv[1], sys.argv[2]
+KEEP = ["PeggleGame_src", "SexyFramework_src"]
+DROP_FILES = {"VorbisMusicPlayer.cs"}
+failed = 0
+
+if os.path.exists(out_root):
+    shutil.rmtree(out_root)
+for d in KEEP:
+    s = os.path.join(src_root, d)
+    if not os.path.isdir(s):
+        sys.exit(f"missing folder: {s}")
+    shutil.copytree(s, os.path.join(out_root, d),
+                    ignore=shutil.ignore_patterns("obj", "bin", "*.csproj", "Properties", "*.resx"))
+for dp, _, fns in os.walk(out_root):
+    for fn in fns:
+        if fn in DROP_FILES:
+            os.remove(os.path.join(dp, fn))
+            print("dropped", fn)
+
+
+def find(fn):
+    hits = [os.path.join(dp, fn) for dp, _, fns in os.walk(out_root) if fn in fns]
+    if len(hits) != 1:
+        sys.exit(f"expected exactly one {fn}, found {len(hits)}")
+    return hits[0]
+
+
+def read(p):
+    with open(p, encoding="utf-8-sig", newline="") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+def write(p, t):
+    with open(p, "w", encoding="utf-8", newline="") as f:
+        f.write(t)
+
+
+def replace_once(fn, old, new, label):
+    global failed
+    p = find(fn)
+    t = read(p)
+    if t.count(old) != 1:
+        print(f"NOT APPLIED ({t.count(old)} matches) {fn}: {label}")
+        failed += 1
+        return
+    write(p, t.replace(old, new))
+    print(f"applied {fn}: {label}")
+
+
+def deyield(fn, header_old, header_new, elem_type, label):
+    """Turn a simple iterator method (only 'yield return X;' / 'yield break;') into one returning a List<elem_type>."""
+    global failed
+    p = find(fn)
+    t = read(p)
+    i = t.find(header_old)
+    if i < 0 or t.count(header_old) != 1:
+        print(f"NOT APPLIED (header) {fn}: {label}")
+        failed += 1
+        return
+    b = t.index("{", i)
+    depth, j = 0, b
+    while True:
+        if t[j] == "{":
+            depth += 1
+        elif t[j] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    body = t[b + 1:j]
+    nl = "\n"
+    body = re.sub(r"yield return (.+?);", r"__r.Add(\1);", body)
+    body = re.sub(r"yield break;", "return __r;", body)
+    if "yield" in body:
+        print(f"NOT APPLIED (complex iterator) {fn}: {label}")
+        failed += 1
+        return
+    body = f"{nl}\t\tList<{elem_type}> __r = new List<{elem_type}>();" + body.rstrip() + f"{nl}\t\treturn __r;{nl}\t"
+    t = t[:i] + header_new + t[i + len(header_old):b + 1] + body + t[j:]
+    write(p, t)
+    print(f"applied {fn}: {label}")
+
+
+# 1. music: the platform player is injected by the Vita main.cpp; no managed fallback
+replace_once("StreamMusicInterface.cs", "mPlayer = PlatformPlayer ?? new VorbisMusicPlayer();", "mPlayer = PlatformPlayer;",
+             "no managed Vorbis fallback")
+
+# 2. iterators -> Lists (C++ has no yield)
+deyield("Emitter.cs", "private IEnumerable<CurvedVal> GetCurves()", "private List<CurvedVal> GetCurves()", "CurvedVal", "GetCurves iterator -> List")
+replace_once("ContentSource.cs", "public abstract IEnumerable<string> EnumerateFiles();", "public abstract List<string> EnumerateFiles();", "EnumerateFiles returns List")
+deyield("FileContentSource.cs", "public override IEnumerable<string> EnumerateFiles()", "public override List<string> EnumerateFiles()", "string",
+        "FileContentSource.EnumerateFiles iterator -> List")
+
+# 3. SexyAppBase: the 'after works' iterator yields exactly once and nothing overrides it:
+#    the first call to MoveNext returned true, the second false (=> finish). Same behaviour with a counter.
+replace_once("SexyAppBase.cs", "private IEnumerable<bool> mLoadingThreadAfterWorksSteps;", "private int mLoadingThreadAfterWorksCalls;", "after-works field 1")
+replace_once("SexyAppBase.cs", "private IEnumerator<bool> mLoadingThreadAfterWorksEnumerator;", "", "after-works field 2")
+replace_once("SexyAppBase.cs",
+             "\t\t\tif (mLoadingThreadAfterWorksSteps == null)\n\t\t\t{\n\t\t\t\tmLoadingThreadAfterWorksSteps = LoadingThreadAfterWorks();\n"
+             "\t\t\t\tmLoadingThreadAfterWorksEnumerator = mLoadingThreadAfterWorksSteps.GetEnumerator();\n\t\t\t}\n"
+             "\t\t\tif (!mLoadingThreadAfterWorksEnumerator.MoveNext())\n",
+             "\t\t\tmLoadingThreadAfterWorksCalls++;\n\t\t\tif (mLoadingThreadAfterWorksCalls > 1)\n",
+             "after-works consumer")
+replace_once("SexyAppBase.cs",
+             "\tpublic virtual IEnumerable<bool> LoadingThreadAfterWorks()\n\t{\n\t\tyield return true;\n\t}\n\n", "",
+             "remove LoadingThreadAfterWorks iterator")
+
+# 4. update checker: no network on the Vita (HttpClient + async + Json); same public API, never finds an update
+write(find("UpdateChecker.cs"), """using System;
+
+namespace Sexy;
+
+// Vita: the GitHub release check (HttpClient, async, System.Text.Json) is removed. Same API, never reports an update.
+public static class UpdateChecker
+{
+	public const string RELEASES_PAGE_URL = "https://github.com/aidrum/peggle-enhanced/releases/latest";
+
+	public static bool HasUpdate
+	{
+		get { return false; }
+	}
+
+	public static void Start()
+	{
+	}
+
+	public static bool TakeUpdate(out string theNewVersion, out string theUrl)
+	{
+		theNewVersion = "";
+		theUrl = RELEASES_PAGE_URL;
+		return false;
+	}
+}
+""")
+print("replaced UpdateChecker.cs with offline stub")
+
+
+# ---- round 3: constructs the translator does not handle, rewritten with the same behaviour ----
+def regex_all(fn, pattern, repl, label, expect=None):
+    global failed
+    p = find(fn)
+    t = read(p)
+    t2, n = re.subn(pattern, repl, t)
+    if n == 0 or (expect is not None and n != expect):
+        print(f"NOT APPLIED ({n} matches) {fn}: {label}")
+        failed += 1
+        return
+    write(p, t2)
+    print(f"applied {fn}: {label} ({n}x)")
+
+
+def remove_method(fn, header, label):
+    """Delete a whole method (header text up to its matching closing brace, plus the blank line after)."""
+    global failed
+    p = find(fn)
+    t = read(p)
+    i = t.find(header)
+    if i < 0 or t.count(header) != 1:
+        print(f"NOT APPLIED (header) {fn}: {label}")
+        failed += 1
+        return
+    i = t.rfind("\n", 0, i) + 1
+    b = t.index("{", i)
+    depth, j = 0, b
+    while True:
+        if t[j] == "{":
+            depth += 1
+        elif t[j] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    end = j + 1
+    while t[end:end + 1] == "\n":
+        end += 1
+    write(p, t[:i] + t[end:])
+    print(f"applied {fn}: {label}")
+
+
+# interface-typed containers -> the concrete types the callers really pass (no IEnumerable/ICollection in the C++ runtime)
+replace_once("DataSync.cs", "public void SyncMap<K, V>(IDictionary<K, V> theMap,", "public void SyncMap<K, V>(SortedDictionary<K, V> theMap,", "SyncMap takes SortedDictionary")
+p_ds = find("DataSync.cs")
+_t = read(p_ds)
+_i = _t.index("\tpublic void SyncSet<T>(ICollection<T> theSet,")
+_b = _t.index("{", _i)
+_d, _j = 0, _b
+while True:
+    if _t[_j] == "{": _d += 1
+    elif _t[_j] == "}":
+        _d -= 1
+        if _d == 0: break
+    _j += 1
+_m = _t[_i:_j + 1]
+_t = _t[:_i] + "\n\n".join(_m.replace("ICollection<T>", c + "<T>") for c in ("HashSet", "SortedSet", "List")) + _t[_j + 1:]
+write(p_ds, _t)
+print("applied DataSync.cs: SyncSet overloads for HashSet / SortedSet / List")
+replace_once("PlayerInfo.cs", "private static void SyncIntSet(DataSync s, ICollection<int> set)", "private static void SyncIntSet(DataSync s, SortedSet<int> set)", "SyncIntSet takes SortedSet")
+replace_once("PakFile.cs", "public IReadOnlyList<string> GetNames()", "public List<string> GetNames()", "GetNames returns List")
+replace_once("CustomLevelPacks.cs", "public static IReadOnlyList<Pack> GetPacks()", "public static List<Pack> GetPacks()", "GetPacks returns List")
+replace_once("MenuNav.cs", "IEnumerable<NavTarget> theTargets)", "List<NavTarget> theTargets)", "FindInDirection takes List")
+replace_once("Board.cs",
+             "\t\tIEnumerable<PhysObj> enumerable2;\n\t\tif (mLogicMgr.mClearLevelMode)\n\t\t{\n\t\t\tIEnumerable<PhysObj> enumerable = mPhysObjs;\n\t\t\tenumerable2 = enumerable;\n\t\t}\n\t\telse\n\t\t{\n\t\t\tIEnumerable<PhysObj> enumerable = mLogicMgr.mGoalPegs;\n\t\t\tenumerable2 = enumerable;\n\t\t}\n",
+             "\t\tList<PhysObj> enumerable2;\n\t\tif (mLogicMgr.mClearLevelMode)\n\t\t{\n\t\t\tenumerable2 = new List<PhysObj>(mPhysObjs);\n\t\t}\n\t\telse\n\t\t{\n\t\t\tenumerable2 = new List<PhysObj>(mLogicMgr.mGoalPegs);\n\t\t}\n",
+             "IEnumerable<PhysObj> -> List")
+replace_once("AIBall.cs",
+             "\t\tforeach (KeyValuePair<float, PhysObj> item2 in list.OrderBy((KeyValuePair<float, PhysObj> e) => e.Key))\n",
+             "\t\tList<KeyValuePair<float, PhysObj>> sortedByDist = new List<KeyValuePair<float, PhysObj>>(list);\n\t\tsortedByDist.Sort((KeyValuePair<float, PhysObj> a, KeyValuePair<float, PhysObj> b) => a.Key.CompareTo(b.Key));\n\t\tforeach (KeyValuePair<float, PhysObj> item2 in sortedByDist)\n",
+             "OrderBy -> stable List.Sort")
+replace_once("LogicMgr.cs",
+             "\t\t\t\tforeach (BallPosInfo item in sortedSet.Reverse())\n",
+             "\t\t\t\tList<BallPosInfo> sortedSetRev = new List<BallPosInfo>(sortedSet);\n\t\t\t\tsortedSetRev.Reverse();\n\t\t\t\tforeach (BallPosInfo item in sortedSetRev)\n",
+             "SortedSet.Reverse() -> reversed List")
+replace_once("FileContentSource.cs", "Directory.EnumerateFiles(root, \"*\", SearchOption.AllDirectories)", "Directory.GetFiles(root, \"*\", SearchOption.AllDirectories)", "GetFiles")
+
+# KeyedCollection base -> plain class that keeps the same insertion-ordered semantics (indexer = position, Contains/Remove = by key)
+write(find("MyTypedKeyCollection.cs"), """using System.Collections.Generic;
+
+namespace Sexy;
+
+// Vita: KeyedCollection<int, TypedKey<T>> replaced by a plain class with the same behaviour
+// (insertion-ordered list; Contains/Remove look an item up by its KeyIdentifier; the int indexer is a position, as in KeyedCollection<int, ...>).
+internal class MyTypedKeyCollection<T> where T : struct
+{
+	public List<TypedKey<T>> Items = new List<TypedKey<T>>();
+
+	private List<int> keys = new List<int>(50);
+
+	public int Count
+	{
+		get { return Items.Count; }
+	}
+
+	public TypedKey<T> this[int index]
+	{
+		get { return Items[index]; }
+	}
+
+	public void Add(TypedKey<T> item)
+	{
+		Items.Add(item);
+		keys.Add(item.KeyIdentifier);
+		keys.Sort();
+	}
+
+	public void Clear()
+	{
+		Items.Clear();
+		keys.Clear();
+	}
+
+	public bool Contains(int key)
+	{
+		for (int i = 0; i < Items.Count; i++)
+		{
+			if (Items[i].KeyIdentifier == key)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public bool Remove(int key)
+	{
+		for (int i = 0; i < Items.Count; i++)
+		{
+			if (Items[i].KeyIdentifier == key)
+			{
+				Items.RemoveAt(i);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public int GetKeyAfter(int key)
+	{
+		int num = GetLastKey();
+		foreach (int key2 in keys)
+		{
+			if (Items[key2].tick > key && Items[key2].tick < num)
+			{
+				num = Items[key2].tick;
+				break;
+			}
+		}
+		return num;
+	}
+
+	public int GetKeyBefore(int key)
+	{
+		int num = GetFirstKey();
+		foreach (int key2 in keys)
+		{
+			if (Items[key2].tick < key && Items[key2].tick > num)
+			{
+				num = Items[key2].tick;
+			}
+			else if (Items[key2].tick >= key)
+			{
+				break;
+			}
+		}
+		return num;
+	}
+
+	public int GetFirstKey()
+	{
+		if (keys.Count > 0)
+		{
+			return keys[0];
+		}
+		return 0;
+	}
+
+	public int GetLastKey()
+	{
+		return keys[keys.Count - 1];
+	}
+
+	public bool empty()
+	{
+		return Count == 0;
+	}
+}
+""")
+print("replaced MyTypedKeyCollection.cs")
+replace_once("KeyInterpolator.cs", "foreach (TypedKey<T> mKey in rhs.mKeys)", "foreach (TypedKey<T> mKey in rhs.mKeys.Items)", "iterate Items")
+
+# small constructs
+regex_all("CustomLevelPacks.cs", r"catch \(Exception (\w+)\) when \([^\n]*\)\n", r"catch (Exception \1)\n", "exception filter removed", 1)
+regex_all("PakFile.cs", r"catch \(Exception (\w+)\) when \([^\n]*\)\n", r"catch (Exception \1)\n", "exception filters removed", 2)
+replace_once("ContentFS.cs", "return OpenResolved(Resolve(thePath) ?? throw new FileNotFoundException(\"Resource not found: \" + thePath));",
+             "string resolvedPath = Resolve(thePath);\n\t\tif (resolvedPath == null)\n\t\t{\n\t\t\tthrow new FileNotFoundException(\"Resource not found: \" + thePath);\n\t\t}\n\t\treturn OpenResolved(resolvedPath);", "throw expression 1")
+replace_once("ContentFS.cs", "return new MemoryStream(virtualFile() ?? throw new FileNotFoundException(\"Unreadable file: \" + theFullPath), writable: false);",
+             "byte[] virtualBytes = virtualFile();\n\t\t\tif (virtualBytes == null)\n\t\t\t{\n\t\t\t\tthrow new FileNotFoundException(\"Unreadable file: \" + theFullPath);\n\t\t\t}\n\t\t\treturn new MemoryStream(virtualBytes, writable: false);", "throw expression 2")
+replace_once("ResourceManager.cs",
+             "\t\t\tImage image = new Image(atlasImageRes.mParent?.mImage ?? throw Throw(\"Atlas not loaded for image: \" + theId), atlasImageRes.mX,",
+             "\t\t\tif (atlasImageRes.mParent == null || atlasImageRes.mParent.mImage == null)\n\t\t\t{\n\t\t\t\tthrow Throw(\"Atlas not loaded for image: \" + theId);\n\t\t\t}\n\t\t\tImage image = new Image(atlasImageRes.mParent.mImage, atlasImageRes.mX,", "throw expression 3")
+replace_once("Common.cs", "thePath[..thePath.LastIndexOf('/')]", "thePath.Substring(0, thePath.LastIndexOf('/'))", "range -> Substring")
+replace_once("Main.cs", "double mLastTapTime = double.NegativeInfinity;", "double mLastTapTime = -1.7976931348623157E+308;", "-infinity literal")
+regex_all("ConfigParser.cs", r"Path\.GetDirectoryName\((\w+)\)\?\.Replace\('\\\\', '/'\) \?\? \"\"", lambda m: '(Path.GetDirectoryName(' + m.group(1) + ') ?? "").Replace(\'\\\\\', \'/\')', "?. on GetDirectoryName", 2)
+replace_once("ImageFileLoader.cs", "Path.GetDirectoryName(path)?.Replace('\\\\', '/') ?? \"\"", "(Path.GetDirectoryName(path) ?? \"\").Replace('\\\\', '/')", "?. on GetDirectoryName (ImageFileLoader)")
+replace_once("ImageFileLoader.cs", "((IDisposable)val)?.Dispose();", "if (val != null)\n\t\t\t\t{\n\t\t\t\t\t((IDisposable)val).Dispose();\n\t\t\t\t}", "?.Dispose()")
+replace_once("StringExtensions.cs", "return s?.Length ?? 0;", "return (s == null) ? 0 : s.Length;", "?.Length")
+replace_once("GraphicsState.cs", "mDrawColor = default;", "mDrawColor = default(SexyColor);", "default literal")
+replace_once("Widget.cs", "Color result = default;", "Color result = default(Color);", "default literal")
+replace_once("PortOptionsDialog.cs", "\t\t\t\treturn 2;\n\t\t\t}\n\t\t\tgoto default;\n\t\tdefault:\n\t\t\treturn 0;", "\t\t\t\treturn 2;\n\t\t\t}\n\t\t\treturn 0;\n\t\tdefault:\n\t\t\treturn 0;", "goto default -> return 0")
+replace_once("SexyUtil.cs", "Version version = typeof(SexyUtil).Assembly.GetName().Version ?? new Version(1, 0);", "Version version = new Version(1, 0);", "no reflection for version")
+regex_all("Graphics.cs", r"\b(startSpritebatch|premultiply): ", "", "named arguments -> positional")
+# Debug.cs: console colours are cosmetic (Vita has no console colours)
+replace_once("Debug.cs", "\t\tConsoleColor foregroundColor = Console.ForegroundColor;\n\t\tConsoleColor backgroundColor = Console.BackgroundColor;\n\t\tAction action = Console.ResetColor;\n", "", "console colours 1")
+regex_all("Debug.cs", r"\t\t(?:foregroundColor|backgroundColor) = ConsoleColor\.\w+;\n", "", "console colours 2")
+regex_all("Debug.cs", r"\t\tConsole\.(?:Foreground|Background)Color = \w+;\n", "", "console colours 3")
+replace_once("Debug.cs", "\t\tConsole.WriteLine(s);\n\t\taction();\n", "\t\tConsole.WriteLine(s);\n", "console colours 4")
+replace_once("ContentFS.cs",
+             "\t\tstring[] array;\n\t\tswitch (text3)\n\t\t{\n\t\tdefault:\n\t\t\tif (text3.Length != 0)\n\t\t\t{\n\t\t\t\tgoto case null;\n\t\t\t}\n\t\t\tarray = new string[6] { \".png\", \".jpg\", \".gif\", \".wav\", \".ogg\", \".txt\" };\n\t\t\tbreak;\n\t\tcase \".tex\":\n\t\tcase \".txz\":\n\t\t\tarray = ImageExts;\n\t\t\tbreak;\n\t\tcase \".caf\":\n\t\t\tarray = SoundExts;\n\t\t\tbreak;\n\t\tcase null:\n\t\t\tarray = Array.Empty<string>();\n\t\t\tbreak;\n\t\t}\n",
+             "\t\tstring[] array;\n\t\tif (text3 == \".tex\" || text3 == \".txz\")\n\t\t{\n\t\t\tarray = ImageExts;\n\t\t}\n\t\telse if (text3 == \".caf\")\n\t\t{\n\t\t\tarray = SoundExts;\n\t\t}\n\t\telse if (text3.Length != 0)\n\t\t{\n\t\t\tarray = Array.Empty<string>();\n\t\t}\n\t\telse\n\t\t{\n\t\t\tarray = new string[6] { \".png\", \".jpg\", \".gif\", \".wav\", \".ogg\", \".txt\" };\n\t\t}\n",
+             "switch with 'goto case null' -> if chain")
+replace_once("Graphics.cs", "int stretchedWidth = theSrcRect?.mWidth ?? theImage.GetCelWidth();", "int stretchedWidth = (theSrcRect.HasValue ? theSrcRect.Value.mWidth : theImage.GetCelWidth());", "?. on TRect? (width)")
+replace_once("Graphics.cs", "int stretchedHeight = theSrcRect?.mHeight ?? theImage.GetCelHeight();", "int stretchedHeight = (theSrcRect.HasValue ? theSrcRect.Value.mHeight : theImage.GetCelHeight());", "?. on TRect? (height)")
+# MyTypedKeyCollection indexer -> method (no operator[] needed); PopLoc: hand-written scan instead of Regex
+replace_once("MyTypedKeyCollection.cs", "\tpublic TypedKey<T> this[int index]\n\t{\n\t\tget { return Items[index]; }\n\t}", "\tpublic TypedKey<T> At(int index)\n\t{\n\t\treturn Items[index];\n\t}", "indexer -> At()")
+regex_all("KeyInterpolatorGeneric.cs", r"mKeys\[([^\[\]]+)\]", r"mKeys.At(\1)", "mKeys[i] -> mKeys.At(i)")
+replace_once("PopLoc.cs", "\t\tforeach (Match item in StringEntryRegex.Matches(input))\n\t\t{\n\t\t\tlist.Add(new KeyValuePair<int, string>(int.Parse(item.Groups[1].Value, CultureInfo.InvariantCulture), DecodeEntities(item.Groups[2].Value)));\n\t\t}\n",
+             "\t\t// was Regex '<String id=\"(\\d+)\">(.*?)</String>' (single line mode)\n\t\tint scanPos = 0;\n\t\twhile (true)\n\t\t{\n\t\t\tint tagStart = input.IndexOf(\"<String id=\\\"\", scanPos);\n\t\t\tif (tagStart < 0)\n\t\t\t{\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tint idStart = tagStart + 12;\n\t\t\tint idEnd = input.IndexOf(\"\\\">\", idStart);\n\t\t\tif (idEnd < 0)\n\t\t\t{\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tbool allDigits = idEnd > idStart;\n\t\t\tfor (int d = idStart; d < idEnd; d++)\n\t\t\t{\n\t\t\t\tif (input[d] < '0' || input[d] > '9')\n\t\t\t\t{\n\t\t\t\t\tallDigits = false;\n\t\t\t\t}\n\t\t\t}\n\t\t\tif (!allDigits)\n\t\t\t{\n\t\t\t\tscanPos = tagStart + 1;\n\t\t\t\tcontinue;\n\t\t\t}\n\t\t\tint textEnd = input.IndexOf(\"</String>\", idEnd + 2);\n\t\t\tif (textEnd < 0)\n\t\t\t{\n\t\t\t\tbreak;\n\t\t\t}\n\t\t\tlist.Add(new KeyValuePair<int, string>(int.Parse(input.Substring(idStart, idEnd - idStart), CultureInfo.InvariantCulture), DecodeEntities(input.Substring(idEnd + 2, textEnd - (idEnd + 2)))));\n\t\t\tscanPos = textEnd + 9;\n\t\t}\n",
+             "Regex scan -> manual")
+regex_all("PopLoc.cs", r"\tprivate static readonly Regex StringEntryRegex = [^\n]*\n", "", "drop Regex field", 1)
+# nested enums hoisted to their own top-level files (a nested enum used in a base class signature made Widget.h include ButtonWidget.h/Dialog.h,
+# and GraphicsState.h include Graphics.h: include cycles in C++)
+def hoist_enum(class_file, enum_name, new_name, label):
+    global failed
+    p = find(class_file)
+    t = read(p)
+    m = re.search(r"\n\tpublic enum " + enum_name + r"\n\t\{.*?\n\t\}\n", t, re.S)
+    if not m:
+        print(f"NOT APPLIED (enum not found) {class_file}: {label}")
+        failed += 1
+        return
+    body = m.group(0).strip("\n")
+    body = "\n".join(line[1:] if line.startswith("\t") else line for line in body.split("\n"))
+    t = t[:m.start()] + "\n" + t[m.end():]
+    write(p, t)
+    d = os.path.dirname(p)
+    write(os.path.join(d, new_name + ".cs"), "namespace Sexy;\n\n" + body.replace("enum " + enum_name, "enum " + new_name, 1) + "\n")
+    print(f"applied {class_file}: hoisted enum {enum_name} -> {new_name}")
+
+
+def rename_everywhere(pattern, repl, label):
+    n = 0
+    for dp, _, fns in os.walk(out_root):
+        for fn in fns:
+            if fn.endswith(".cs"):
+                p = os.path.join(dp, fn)
+                t = read(p)
+                t2, k = re.subn(pattern, repl, t)
+                if k:
+                    write(p, t2)
+                    n += k
+    print(f"applied (all files): {label} ({n}x)")
+
+
+hoist_enum("ButtonWidget.cs", "ColorType", "ButtonWidget_ColorType", "ButtonWidget.ColorType")
+hoist_enum("Dialog.cs", "DialogColour", "Dialog_DialogColour", "Dialog.DialogColour")
+hoist_enum("Graphics.cs", "DrawMode", "Graphics_DrawMode", "Graphics.DrawMode")
+rename_everywhere(r"\bButtonWidget\.ColorType\b", "ButtonWidget_ColorType", "ButtonWidget.ColorType uses")
+rename_everywhere(r"\bDialog\.DialogColour\b", "Dialog_DialogColour", "Dialog.DialogColour uses")
+rename_everywhere(r"\bGraphics\.DrawMode\b", "Graphics_DrawMode", "Graphics.DrawMode uses")
+regex_all("Dialog.cs", r"(?<![\w.])DialogColour\b", "Dialog_DialogColour", "bare DialogColour in Dialog")
+regex_all("Graphics.cs", r"(?<![\w.])DrawMode\b", "Graphics_DrawMode", "bare DrawMode in Graphics")
+
+# KeyedCollection indexer -> At() in every KeyInterpolator flavour
+for kf in ("KeyInterpolatorFloat.cs", "KeyInterpolatorInt.cs", "KeyInterpolatorTPoint.cs"):
+    regex_all(kf, r"mKeys\[([^\[\]]+)\]", r"mKeys.At(\1)", "mKeys[i] -> mKeys.At(i)")
+# Buffer.cs: multi-dimensional array (de)serialisers: nothing calls them
+for h in ("public void WriteBoolean2DArray(bool[,] theBool)", "public void WriteLong2DArray(int[,] theLong)", "public void WriteLong3DArray(int[,,] theLong)",
+          "public bool[,] ReadBoolean2DArray()", "public int[,] ReadLong2DArray()", "public int[,,] ReadLong3DArray()"):
+    remove_method("Buffer.cs", h, "unused: " + h)
+
+
+# ---- round 8: ILSpy lost the type argument of Nullable<T> (XNA types were unresolved at decompile time): restore it ----
+for nf in ("Graphics.cs", "PrimitiveBatch.cs"):
+    regex_all(nf, r"\bNullable (transform2?|theTransform)\b", r"Matrix? \1", "Nullable transform -> Matrix? in " + nf)
+    regex_all(nf, r"\bNullable theColor\b", "Color? theColor", "Nullable theColor -> Color? in " + nf)
+regex_all("Graphics.cs", r"\(Nullable\)", "(Matrix?)", "(Nullable) cast -> (Matrix?)")
+regex_all("PrimitiveBatch.cs", r"new Nullable\(BaseTransform\)", "new Matrix?(BaseTransform)", "new Nullable(BaseTransform)")
+regex_all("PrimitiveBatch.cs", r"\(\(Nullable\)null\)", "((Matrix?)null)", "(Nullable)null")
+regex_all("Main.cs", r"\bNullable NativeScreenSize\b", "Point? NativeScreenSize", "NativeScreenSize type")
+regex_all("Main.cs", r"\bNullable nativeScreenSize\b", "Point? nativeScreenSize", "nativeScreenSize type")
+regex_all("Main.cs", r"\bNullable pad\b", "GamePadState? pad", "pad type")
+regex_all("DebugScript.cs", r"\bNullable Pad\b", "GamePadState? Pad", "Pad type")
+
+# ---- round 8 (C# oddities) ----
+regex_all("GraphicsState.cs", r"\[CompilerGenerated\]\s*get\s*\{[^{}]*return field;\s*\}\s*\[CompilerGenerated\]\s*((?:protected |private |internal )?)set\s*\{[^{}]*field = value;\s*\}", r"get; \1set;", "field-keyword auto properties")
+replace_once("CharacterDialog.cs", "is ThunderCheckbox { mChecked: false } thunderCheckbox && MenuNav.IsInside(thunderCheckbox, this)", "is ThunderCheckbox thunderCheckbox && !thunderCheckbox.mChecked && MenuNav.IsInside(thunderCheckbox, this)", "property pattern")
+replace_once("InterfaceMgr.cs", "\t\tint num7;\n\t\tif (mBoard.mTrophyInfo != null)", "\t\tint num7;\n\t\tImage image;\n\t\tif (mBoard.mTrophyInfo != null)", "hoist image decl above goto")
+replace_once("InterfaceMgr.cs", "\t\tImage image = Res.IMAGE_INT_FBFREEBALL;", "\t\timage = Res.IMAGE_INT_FBFREEBALL;", "image assign")
+replace_once("NewUserDialog.cs", "stringBuilder.Length--;", "stringBuilder.Length = stringBuilder.Length - 1;", "Length--")
+replace_once("CurvedVal.cs", "(object)mDataP != mCurDataPStr", "mDataP != mCurDataPStr", "string ref compare")
+replace_once("KeyInterpolatorGeneric.cs", "\tpublic delegate T InterpolatorMethod(float f, T a, T b);\n", "", "drop nested delegate")
+regex_all("KeyInterpolatorGeneric.cs", r"\bInterpolatorMethod\b", "Func<float, T, T, T>", "InterpolatorMethod -> Func")
+
+# ---- round 8: PopLoc without Regex (DecodeEntities / SameFormatSpecs hand-written) ----
+_poploc_tail = """	private static string DecodeEntity(string value)
+	{
+		if (value.Length == 0)
+		{
+			return null;
+		}
+		if (value.StartsWith("#x"))
+		{
+			if (value.Length < 3)
+			{
+				return null;
+			}
+			for (int k = 2; k < value.Length; k++)
+			{
+				char h = value[k];
+				if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')))
+				{
+					return null;
+				}
+			}
+			return char.ConvertFromUtf32(int.Parse(value.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+		}
+		if (value[0] == '#')
+		{
+			if (value.Length < 2)
+			{
+				return null;
+			}
+			for (int k = 1; k < value.Length; k++)
+			{
+				if (value[k] < '0' || value[k] > '9')
+				{
+					return null;
+				}
+			}
+			return char.ConvertFromUtf32(int.Parse(value.Substring(1), CultureInfo.InvariantCulture));
+		}
+		for (int k = 0; k < value.Length; k++)
+		{
+			char l = value[k];
+			if (!((l >= 'a' && l <= 'z') || (l >= 'A' && l <= 'Z')))
+			{
+				return null;
+			}
+		}
+		if (value == "nbsp")
+		{
+			return " ";
+		}
+		if (value == "cr")
+		{
+			return "\\n";
+		}
+		if (value == "amp")
+		{
+			return "&";
+		}
+		if (value == "lt")
+		{
+			return "<";
+		}
+		if (value == "gt")
+		{
+			return ">";
+		}
+		if (value == "quot")
+		{
+			return "\\"";
+		}
+		if (value == "apos")
+		{
+			return "'";
+		}
+		return null;
+	}
+
+	private static string DecodeEntities(string theString)
+	{
+		System.Text.StringBuilder sb = new System.Text.StringBuilder();
+		int i = 0;
+		while (i < theString.Length)
+		{
+			char c = theString[i];
+			if (c != '&')
+			{
+				sb.Append(c);
+				i++;
+				continue;
+			}
+			int semi = theString.IndexOf(';', i + 1);
+			string rep = null;
+			if (semi > i + 1)
+			{
+				rep = DecodeEntity(theString.Substring(i + 1, semi - i - 1));
+			}
+			if (rep == null)
+			{
+				sb.Append(c);
+				i++;
+			}
+			else
+			{
+				sb.Append(rep);
+				i = semi + 1;
+			}
+		}
+		return sb.ToString();
+	}
+
+	private static List<string> GetFormatSpecs(string s)
+	{
+		List<string> list = new List<string>();
+		int i = 0;
+		while (i < s.Length)
+		{
+			if (s[i] != '%')
+			{
+				i++;
+				continue;
+			}
+			int j = i + 1;
+			while (j < s.Length && (s[j] == '-' || s[j] == '+' || s[j] == ' ' || s[j] == '#' || s[j] == '0'))
+			{
+				j++;
+			}
+			while (j < s.Length && s[j] >= '0' && s[j] <= '9')
+			{
+				j++;
+			}
+			if (j < s.Length && s[j] == '.')
+			{
+				int k = j + 1;
+				while (k < s.Length && s[k] >= '0' && s[k] <= '9')
+				{
+					k++;
+				}
+				if (k > j + 1)
+				{
+					j = k;
+				}
+			}
+			if (j < s.Length && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || s[j] == '%'))
+			{
+				list.Add(s.Substring(i, j + 1 - i));
+				i = j + 1;
+			}
+			else
+			{
+				i++;
+			}
+		}
+		return list;
+	}
+
+	public static bool SameFormatSpecs(string theEnglish, string theTranslated)
+	{
+		List<string> a = GetFormatSpecs(theEnglish);
+		List<string> b = GetFormatSpecs(theTranslated);
+		if (a.Count != b.Count)
+		{
+			return false;
+		}
+		for (int i = 0; i < a.Count; i++)
+		{
+			if (a[i] != b[i])
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+}
+"""
+_pp = find("PopLoc.cs")
+_pt = read(_pp)
+_i = _pt.index("\tprivate static string DecodeEntities(string theString)")
+_pt = _pt[:_i] + _poploc_tail
+_pt = re.sub(r"\tprivate static readonly Regex (EntityRegex|FormatSpecRegex) = [^\n]*\n", "", _pt)
+write(_pp, _pt)
+print("applied PopLoc.cs: Regex-free DecodeEntities/SameFormatSpecs")
+
+replace_once("ProfileMgr.cs", "\t\tusing (SortedDictionary<string, PlayerInfo>.ValueCollection.Enumerator enumerator = mProfileMap.Values.GetEnumerator())\n\t\t{\n\t\t\tif (enumerator.MoveNext())\n\t\t\t{\n\t\t\t\tplayerInfo = enumerator.Current;\n\t\t\t}\n\t\t}\n",
+             "\t\tforeach (PlayerInfo firstProfile in mProfileMap.Values)\n\t\t{\n\t\t\tplayerInfo = firstProfile;\n\t\t\tbreak;\n\t\t}\n", "ValueCollection.Enumerator -> foreach")
+
+regex_all("TPoint.cs", r"obj == null \|\| GetType\(\) != obj\.GetType\(\)", "obj == null || !(obj is TPoint)", "TPoint.Equals type test")
+regex_all("TPointFloat.cs", r"obj == null \|\| GetType\(\) != obj\.GetType\(\)", "obj == null || !(obj is TPoint)", "TPointFloat.Equals type test")
+replace_once("DebugScript.cs", "return theWidget.GetType().Name;", "return \"Widget\";", "debug widget name")
+
+# ---- round 9 ----
+replace_once("InterfaceMgr.cs", "\t\tImage image;\n\t\tif (mBoard.mTrophyInfo != null)", "\t\tImage image;\n\t\tint theColor;\n\t\tint num8;\n\t\tif (mBoard.mTrophyInfo != null)", "hoist more decls above goto")
+replace_once("InterfaceMgr.cs", "\t\tIL_0123:\n\t\tint theColor;\n\t\tint num8;\n", "\t\tIL_0123:\n", "drop late decls")
+# Vita: native screen size is the Vita display
+regex_all("Main.cs", r"NativeScreenSize\?\.X \?\? Constants\.DefaultWindowWidth", "(NativeScreenSize.HasValue ? NativeScreenSize.Value.X : Constants.DefaultWindowWidth)", "NativeScreenSize?.X")
+regex_all("Main.cs", r"NativeScreenSize\?\.Y \?\? Constants\.ScreenHeight", "(NativeScreenSize.HasValue ? NativeScreenSize.Value.Y : Constants.ScreenHeight)", "NativeScreenSize?.Y")
+regex_all("Main.cs", r"\bEnumerator enumerator = state3\.GetEnumerator\(\);", "TouchEnumerator enumerator = state3.GetEnumerator();", "touch enumerator type")
+regex_all("KeyInterpolatorGeneric.cs", r"\bFunc<float, T, T, T>", "System.Func<float, T, T, T>", "qualify Func")
+for nf in ("Widget.cs", "SexyAppBase.cs"):
+    regex_all(nf, r"\{(?:\w+\.)?GetType\(\)\}", "type", "GetType() in log strings " + nf)
+# no browser / process on the Vita
+regex_all("SexyAppBase.cs", r"(?s)ProcessStartInfo processStartInfo;.*?using \(Process\.Start\(processStartInfo\)\)\s*\{\s*\}\s*return true;", "return false;", "OpenURL without Process")
+regex_all("SexyUtil.cs", r"(?s)Version version = new Version\(1, 0\);.*?return text;", 'return "1.0";', "port version string")
+regex_all("ThunderballApp.cs", r"if \(!Enum\.TryParse<Constants\.LanguageIndex>\(.*?\) \|\| !Enum\.IsDefined\(result\)\)", "Constants.LanguageIndex result = (Constants.LanguageIndex)0;\n\t\tif (true)", "system language -> default")
+regex_all("ThunderballApp.cs", r"using \(Dictionary<int, Dialog>\.KeyCollection\.Enumerator enumerator = mDialogMap\.Keys\.GetEnumerator\(\)\)\s*\{\s*if \(enumerator\.MoveNext\(\)\)\s*\{\s*num = enumerator\.Current;\s*\}\s*\}", "foreach (int firstKey in mDialogMap.Keys)\n\t\t\t\t{\n\t\t\t\t\tnum = firstKey;\n\t\t\t\t\tbreak;\n\t\t\t\t}", "KeyCollection.Enumerator")
+regex_all("SexyAppBase.cs", r"Debug\.OutputDebug\(t\);", "Debug.OutputDebug(t.ToString());", "OutputDebug(Exception)")
+
+
+cs = sum(1 for dp, _, fns in os.walk(out_root) for f in fns if f.endswith(".cs"))
+# ---- round 10
+regex_all("PrimitiveBatch.cs", r"\(\(Effect\)(\w+)\)", r"\1", "drop (Effect) cast on BasicEffect")
+regex_all("Graphics.cs", r"\(\(Effect\)(\w+)\)", r"\1", "drop (Effect) cast on quadEffect")
+regex_all("Graphics.cs", r"\(\(IDisposable\)enumerator/\*[^*]*\*/\)", "enumerator", "drop IDisposable cast (Graphics)")
+regex_all("Main.cs", r"\(\(IDisposable\)enumerator/\*[^*]*\*/\)", "enumerator", "drop IDisposable cast (Main)")
+regex_all("ImageFileLoader.cs", r"\(\(IDisposable\)val\)", "val", "drop IDisposable cast (ImageFileLoader)")
+regex_all("DebugScript.cs", r"\(\(IDisposable\)val\)", "val", "drop IDisposable cast (DebugScript)")
+regex_all("Main.cs", r"\(RenderTargetUsage\)(\d+)", r"\1", "RenderTargetUsage cast")
+regex_all("Main.cs", r"\(PresentInterval\)(\d+)", r"\1", "PresentInterval cast")
+replace_once("SexyAppBase.cs", "new Thread(LoadingThreadProcStub)", "new Thread(() => LoadingThreadProcStub())", "thread lambda")
+replace_once("InterfaceMgr.cs", "\t\t\t\tgoto IL_0113;", "\t\t\t\timage = Res.IMAGE_INT_FBPOINTS;\n\t\t\t\tgoto IL_0123;", "goto 1")
+replace_once("InterfaceMgr.cs", "\t\t\tgoto IL_0113;", "\t\t\timage = Res.IMAGE_INT_FBPOINTS;\n\t\t\tgoto IL_0123;", "goto 2")
+replace_once("InterfaceMgr.cs", "\t\tIL_0113:\n\t\timage = Res.IMAGE_INT_FBPOINTS;\n\t\tgoto IL_0123;\n", "", "drop tail label")
+
+replace_once("Graphics.cs", "\t\tGraphicsDevice.ScissorRectangle = inRect;", "\t\tGraphicsDevice.ScissorRectangle = new Rectangle(inRect.mX, inRect.mY, inRect.mWidth, inRect.mHeight);", "scissor from TRect")
+
+regex_all("PrimitiveBatch.cs", r"\.Passes\[0\]", ".Passes.Get(0)", "Passes[0] -> Get(0)", expect=2)
+
+# round 18: no GC on the Vita - free the decoded pixel arrays as soon as they are uploaded
+regex_all("ImageFileLoader.cs", r"(val\.SetData<uint>\(array\);)(\s*return val;)", r"\1 NativeHost.FreePixels(array);\2", "free pixels after upload", expect=2)
+regex_all("ImageFileLoader.cs", r"(array\[i\] = \(array\[i\] & 0xFFFFFF\) \| \(\(array2\[i\] & 0xFF\) << 24\);\s*\}\s*\})", r"\1 NativeHost.FreePixels(array2);", "free alpha-mask pixels", expect=1)
+
+# round 19: Vita keyboard - pump the native IME dialog from the edit field's per-frame poll
+regex_all("EditManager.cs", r"(public void UpdatePrompt\(\)\s*\{)", r"\1 PeggleHost.PumpPrompt();", "pump native text prompt", expect=1)
+
+# round 20: ExtrudeEdges allocates two int[w*h] scratch arrays per atlas (32 MB for a 2048x2048 one): free them
+regex_all("ImageFileLoader.cs", r"(pixels\[n\] = pixels\[array2\[n\]\];\s*\}\s*\})", r"\1 NativeHost.FreeInts(array); NativeHost.FreeInts(array2);", "free ExtrudeEdges scratch", expect=1)
+
+# round 22: the loader cannot be a thread here (Thread.Start runs inline, and it started inside LoadContent, before the first frame), so the loading
+# work becomes a per-frame step: SexyAppBase.DoUpdateFrames calls LoadingThreadStep(), which loads resources for ~12 ms and returns false until done.
+replace_once("SexyAppBase.cs", "public virtual void LoadingThreadProc()", "public bool mLoaderOnThread;\n\n\tpublic virtual bool LoadingThreadStep()\n\t{\n\t\tLoadingThreadProc();\n\t\treturn true;\n\t}\n\n\t// round 27: the loader runs on its own thread (Vita: platform/peggle_native.cpp) so the loading screen keeps drawing at 60 fps; its texture calls are queued\n\t// and executed by the main thread (vita_gfx.cpp). loader.cfg threaded_load=0 falls back to one LoadingThreadStep() per frame.\n\tpublic void LoadingThreadThreadMain()\n\t{\n\t\ttry\n\t\t{\n\t\t\twhile (!LoadingThreadStep())\n\t\t\t{\n\t\t\t}\n\t\t}\n\t\tcatch (Exception ex)\n\t\t{\n\t\t\tDebug.Log(DebugType.Error, \"Loader thread exception: \" + ex.Message);\n\t\t}\n\t\tNativeHost.WaitUploads();\n\t\tmLoadingThreadCompleted = true;\n\t}\n\n\tpublic virtual void LoadingThreadProc()", "LoadingThreadStep base + thread main")
+regex_all("SexyAppBase.cs", r"Thread thread = new Thread\(\(\) => LoadingThreadProcStub\(\)\);\s*thread\.IsBackground = true;\s*thread\.Start\(\);\s*mLoadingThreadStarted = true;", "mLoadingThreadStarted = true;\n\t\t\tif (NativeHost.ThreadedLoading())\n\t\t\t{\n\t\t\t\tmLoaderOnThread = true;\n\t\t\t\tThread thread = new Thread(() => LoadingThreadThreadMain());\n\t\t\t\tthread.IsBackground = true;\n\t\t\t\tthread.Start();\n\t\t\t}", "StartLoadingThread: loader thread or per-frame step", expect=1)
+replace_once("SexyAppBase.cs", "mUpdateCount++;\n\t\tif (mLoadingThreadCompleted && !mLoaded)", "mUpdateCount++;\n\t\tif (mLoadingThreadStarted && !mLoadingThreadCompleted && !mLoaderOnThread && LoadingThreadStep())\n\t\t{\n\t\t\tmLoadingThreadCompleted = true;\n\t\t}\n\t\tif (mLoadingThreadCompleted && !mLoaded)", "step the loader each frame")
+_tp = find("ThunderballApp.cs"); _tt = read(_tp)
+_m = re.search(r"public override void LoadingThreadProc\(\)\s*\{.*?MakeFeverStars\(\);\s*\}", _tt, re.S)
+if not _m:
+    print("NOT APPLIED ThunderballApp.cs: LoadingThreadProc -> LoadingThreadStep"); failed += 1
+else:
+    _new = """private string[] mLTGroups;
+	private int mLTIndex;
+	private bool mLTGroupStarted;
+	private bool mLTInit;
+
+	public override bool LoadingThreadStep()
+	{
+		long ltStart = System.Diagnostics.Stopwatch.GetTimestamp();
+		if (!mLTInit)
+		{
+			mLTInit = true;
+			mLTGroups = GetLoadingThreadGroups();
+			int first = (mLazyResourceLoading ? 4 : 0);
+			mNumLoadingThreadTasks = 0;
+			for (int i = first; i < mLTGroups.Length; i++)
+			{
+				mNumLoadingThreadTasks += mResourceManager.GetNumResources(mLTGroups[i]);
+			}
+			mLTIndex = first;
+			mLTGroupStarted = false;
+		}
+		while (mLTIndex < mLTGroups.Length)
+		{
+			if (!mLTGroupStarted)
+			{
+				mResourceManager.StartLoadResources(mLTGroups[mLTIndex]);
+				mLTGroupStarted = true;
+			}
+			while (mResourceManager.LoadNextResource() && !mShutdown)
+			{
+				mCompletedLoadingThreadTasks++;
+				if ((System.Diagnostics.Stopwatch.GetTimestamp() - ltStart) * 1000 / System.Diagnostics.Stopwatch.Frequency > 12)
+				{
+					return false;
+				}
+			}
+			if (mShutdown)
+			{
+				return true;
+			}
+			if (mResourceManager.HadError())
+			{
+				ShowResourceError(false);
+				mLoadingFailed = true;
+				return true;
+			}
+			mResourceManager.SetGroupAsLoaded(mLTGroups[mLTIndex]);
+			if (!Res.ExtractResourcesByName(mResourceManager, mLTGroups[mLTIndex], false))
+			{
+				ShowResourceError(false);
+				mLoadingFailed = true;
+				return true;
+			}
+			mLTIndex++;
+			mLTGroupStarted = false;
+		}
+		MakeFeverStars();
+		return true;
+	}"""
+    write(_tp, _tt[:_m.start()] + _new + _tt[_m.end():])
+    print("applied ThunderballApp.cs: LoadingThreadProc -> incremental LoadingThreadStep")
+regex_all("ImageFileLoader.cs", r"(uint\[\] array = PlatformDecoder\()", r"NativeHost.NoteLoad(theFullPath); \1", "note the image path for the OOM line", expect=1)
+
+# round 24: ImageLib.Resize allocated float[w*h*4] twice (74 MB + 82 MB for the 2925x1575 Nights loading sheet) and never freed anything -> OOM.
+# Streaming Catmull-Rom resize: horizontal pass per source row into a small ring of float rows, vertical pass straight into the output.
+_ip = find("ImageLib.cs"); _it = read(_ip)
+_a = _it.index("\tpublic static ImageLibImage Resize(")
+_b = _it.index("\tprivate static void ComputeWeights(")
+_resize = """\tpublic static ImageLibImage Resize(ImageLibImage theImage, int theWidth, int theHeight)
+	{
+		ImageLibImage imageLibImage = new ImageLibImage(theWidth, theHeight);
+		NativeHost.ResizeBits(theImage.mBits, theImage.mWidth, theImage.mHeight, imageLibImage.mBits, theWidth, theHeight);
+		return imageLibImage;
+	}
+
+"""
+write(_ip, _it[:_a] + _resize + _it[_b:])
+print("applied ImageLib.cs: Resize -> native Catmull-Rom (peggle_resize_bits)")
+replace_once("ImageLibImage.cs", "val.SetData<uint>((uint[])mBits.Clone());", "val.SetData<uint>(mBits);", "CreateImage without a full clone")
+replace_once("SexyUtil.cs", "\t\t\ttheImage = ImageLib.Resize(theImage, theWidth, theHeight);\n\t\t}\n\t\treturn theImage.CreateImage();",
+             "\t\t\tImageLibImage aResized = ImageLib.Resize(theImage, theWidth, theHeight);\n\t\t\tNativeHost.FreePixels(theImage.mBits);\n\t\t\ttheImage = aResized;\n\t\t}\n\t\tImage aResult = theImage.CreateImage();\n\t\tNativeHost.FreePixels(theImage.mBits);\n\t\treturn aResult;", "LoadResizedImage frees source and result bits")
+replace_once("SexyUtil.cs", "\t\treturn LoadResizedImage(imageLibImage, bACKGROUND_IMAGE_WIDTH, bACKGROUND_IMAGE_HEIGHT);", "\t\tNativeHost.FreePixels(image.mBits);\n\t\treturn LoadResizedImage(imageLibImage, bACKGROUND_IMAGE_WIDTH, bACKGROUND_IMAGE_HEIGHT);", "LoadDSBackground frees its source bits")
+
+# ---- r29: per-pixel loops of ImageFileLoader run natively
+_fp = find("ImageFileLoader.cs"); _ft = read(_fp)
+_a = _ft.index("\tprivate static void ExtrudeEdges("); _b = _ft.index("\tpublic static uint[] LoadBits(GraphicsDevice theDevice, string thePath, out int theWidth, out int theHeight)\n")
+_ft = _ft[:_a] + """\tprivate static void ExtrudeEdges(uint[] pixels, int w, int h, List<Rectangle> theRects)
+	{
+		int[] aRects = new int[theRects.Count * 4];
+		for (int k = 0; k < theRects.Count; k++)
+		{
+			Rectangle r = theRects[k];
+			aRects[k * 4] = r.Left; aRects[k * 4 + 1] = r.Top; aRects[k * 4 + 2] = r.Right; aRects[k * 4 + 3] = r.Bottom;
+		}
+		NativeHost.ExtrudeEdges(pixels, w, h, aRects, theRects.Count);
+		NativeHost.FreeInts(aRects);
+	}
+
+""" + _ft[_b:]
+_a = _ft.index("\tpublic static void Premultiply(uint[] pixels)"); _b = _ft.index("\tpublic static string FindAlphaMask(")
+_ft = _ft[:_a] + """\tpublic static void Premultiply(uint[] pixels)
+	{
+		NativeHost.Premultiply(pixels);
+	}
+
+	public static void Unpremultiply(uint[] pixels)
+	{
+		NativeHost.Unpremultiply(pixels);
+	}
+
+""" + _ft[_b:]
+write(_fp, _ft)
+print("applied ImageFileLoader.cs: native ExtrudeEdges / Premultiply / Unpremultiply")
+replace_once("ImageFileLoader.cs", "for (int i = 0; i < array.Length; i++)\n\t\t\t\t{\n\t\t\t\t\tarray[i] = (array[i] & 0xFFFFFF) | ((array2[i] & 0xFF) << 24);\n\t\t\t\t}", "NativeHost.MergeAlpha(array, array2);", "alpha-mask merge native")
+
+
+# ---- r30: stop the per-frame leaks found in the alloc report (no GC here)
+# Graphics.Create() temporaries and Transform temporaries come from a pool that is recycled once per drawn frame
+replace_once("Graphics.cs", "\tpublic Graphics Create()\n\t{\n\t\treturn new Graphics(this);\n\t}",
+"""\tprivate static List<Graphics> sTempPool = new List<Graphics>();
+	private static int sTempUsed = 0;
+
+	public static void RecycleTemps()
+	{
+		sTempUsed = 0;
+	}
+
+	public Graphics Create()
+	{
+		Graphics graphics;
+		if (sTempUsed < sTempPool.Count)
+		{
+			graphics = sTempPool[sTempUsed];
+			graphics.CopyStateFrom(this);
+			graphics.add = false;
+			graphics.polyFillBegun = false;
+			graphics.triangleBatchTexture = null;
+		}
+		else
+		{
+			graphics = new Graphics(this);
+			sTempPool.Add(graphics);
+		}
+		sTempUsed++;
+		return graphics;
+	}""", "Graphics.Create pooled per frame")
+replace_once("Transform.cs", "\tpublic Transform(Transform theTransform)",
+"""\tprivate static List<Transform> sTempPool = new List<Transform>();
+	private static int sTempUsed = 0;
+
+	public static void RecycleTemps()
+	{
+		sTempUsed = 0;
+	}
+
+	public static Transform GetTemp()
+	{
+		Transform transform;
+		if (sTempUsed < sTempPool.Count)
+		{
+			transform = sTempPool[sTempUsed];
+			transform.Reset();
+		}
+		else
+		{
+			transform = new Transform();
+			sTempPool.Add(transform);
+		}
+		sTempUsed++;
+		return transform;
+	}
+
+	public Transform(Transform theTransform)""", "Transform.GetTemp pool")
+_tp = find("Transform.cs"); _tt = read(_tp)
+if "using System.Collections.Generic;" not in _tt:
+    write(_tp, "using System.Collections.Generic;\n" + _tt)
+_gp = find("Graphics.cs"); _gt = read(_gp)
+for _f in ("ImageFileLoader.cs",):
+    pass
+import re as _re
+_n = 0
+for _fn in ("Ball.cs", "CharacterMgr.cs", "Effect.cs", "Gun.cs", "Board.cs", "LogicMgr.cs", "EffectMgr.cs", "FloatingText.cs", "SpeechBubble.cs",
+            # r44: the r43 soak log showed 667k leaked Transforms from the end credits alone; same fix everywhere else a draw method makes one
+            "StoryScreen.cs", "ParticleEmitter.cs", "WoWMenuScene.cs", "NightsEndingScreen.cs", "PhysObj.cs", "LightningSparkEffect.cs", "PegInfo.cs", "TrophyRoom.cs", "AreaParticleEffect.cs"):
+    try:
+        _p = find(_fn)
+    except Exception:
+        continue
+    _t = read(_p)
+    _t2, _c = _re.subn(r"(?m)^(\s+)Transform (\w+) = new Transform\(\);", r"\1Transform \2 = Transform.GetTemp();", _t)
+    if _c:
+        write(_p, _t2); _n += _c
+print("applied: %d local 'new Transform()' -> Transform.GetTemp()" % _n)
+replace_once("Main.cs", "\t\t\tGlobalStaticVars.gSexyAppBase.DrawGame(gameTime);", "\t\t\tGraphics.RecycleTemps();\n\t\t\tTransform.RecycleTemps();\n\t\t\tGlobalStaticVars.gSexyAppBase.DrawGame(gameTime);", "recycle temp pools each frame")
+# update-loop snapshot arrays
+replace_once("Board.cs", "\t\t\t\tarray[i].Update();\n\t\t\t}\n", "\t\t\t\tarray[i].Update();\n\t\t\t}\n\t\t\tNativeHost.FreePhysObjs(array);\n", "free PhysObj snapshot 1")
+replace_once("Board.cs", "\t\t\t\tarray[i].UpdateSlowMo(theFraction);\n\t\t\t}\n", "\t\t\t\tarray[i].UpdateSlowMo(theFraction);\n\t\t\t}\n\t\t\tNativeHost.FreePhysObjs(array);\n", "free PhysObj snapshot 2")
+replace_once("Board.cs", "\t\t\tif (mSlowMo)\n\t\t\t{\n\t\t\t\tmSlowMoPending = false;", "\t\t\tNativeHost.FreeBalls(array2);\n\t\t\tif (mSlowMo)\n\t\t\t{\n\t\t\t\tmSlowMoPending = false;", "free Ball snapshot")
+# character art buffers
+replace_once("CharacterMgr.cs", "characterImage2.mBorderRect.mWidth, characterImage2.mBorderRect.mHeight);\n\t\t}\n\t}",
+ "characterImage2.mBorderRect.mWidth, characterImage2.mBorderRect.mHeight);\n\t\t}\n\t\tNativeHost.FreePixels(imageLibImage.mBits);\n\t\tNativeHost.FreePixels(image.mBits);\n\t\tNativeHost.FreePixels(image3.mBits);\n\t\tif (image4 != null)\n\t\t{\n\t\t\tNativeHost.FreePixels(image4.mBits);\n\t\t}\n\t}", "CharacterMgr frees its source pixel buffers")
+replace_once("NightsEndingArt.cs", "\tpublic static void ReleaseBits()\n\t{\n\t\tsBits.Clear();", "\tpublic static void ReleaseBits()\n\t{\n\t\tforeach (KeyValuePair<string, ImageLibImage> aItem in sBits)\n\t\t{\n\t\t\tif (aItem.Value != null)\n\t\t\t{\n\t\t\t\tNativeHost.FreePixels(aItem.Value.mBits);\n\t\t\t}\n\t\t}\n\t\tsBits.Clear();", "ReleaseBits frees pixels")
+
+# ---- r32: mask-only images (fonts' *_.gif, character masks) were decoded twice and the first copy leaked
+_fp = find("ImageFileLoader.cs"); _ft = read(_fp)
+_old = """\t\telse
+\t\t{
+\t\t\tReadPixels(theDevice, text2, out theWidth2, out theHeight2);
+\t\t\tarray = new uint[theWidth2 * theHeight2];
+\t\t\tArray.Fill(array, uint.MaxValue);
+\t\t}"""
+assert _ft.count(_old) == 1, "mask-only branch not found"
+_ft = _ft.replace(_old, """\t\telse
+\t\t{
+\t\t\taMaskPixels = ReadPixels(theDevice, text2, out theWidth2, out theHeight2);
+\t\t\tarray = new uint[theWidth2 * theHeight2];
+\t\t\tArray.Fill(array, uint.MaxValue);
+\t\t}""")
+_ft = _ft.replace("\t\tuint[] array;\n\t\tint theWidth2;\n\t\tint theHeight2;\n\t\tif (text != null)", "\t\tuint[] array;\n\t\tuint[] aMaskPixels = null;\n\t\tint theWidth2;\n\t\tint theHeight2;\n\t\tif (text != null)", 1)
+_old2 = "\t\t\tuint[] array2 = ReadPixels(theDevice, text2, out var theWidth3, out var theHeight3);"
+assert _ft.count(_old2) == 1
+_ft = _ft.replace(_old2, """\t\t\tint theWidth3 = theWidth2;
+\t\t\tint theHeight3 = theHeight2;
+\t\t\tuint[] array2 = aMaskPixels;
+\t\t\tif (array2 == null)
+\t\t\t{
+\t\t\t\tarray2 = ReadPixels(theDevice, text2, out theWidth3, out theHeight3);
+\t\t\t}""")
+assert "uint[] aMaskPixels = null;" in _ft
+write(_fp, _ft)
+print("applied ImageFileLoader.cs: mask-only images decoded once and freed")
+replace_once("GameSelectDialog.cs", 'if (mType == 0 && StageMgr.GetAdventurePage("extreme") != null && StageMgr.GetAdventurePage("wow") != null)', 'if (mType == 99)', "remove the More Adventures button (Back is centered)")
+
+# ---- r33: Low Memory Mode (lazy resource loading) is the default on the Vita (the game only defaults it on Android/iOS)
+replace_once("ThunderballApp.cs", "\t\tmLazyResourceLoading = Main.IsMobile;\n\t\tRegistryReadBoolean(\"LazyLoading\", ref mLazyResourceLoading);", "\t\tmLazyResourceLoading = true;", "Low Memory Mode is always on (a saved 'off' is ignored)")
+# the option is gone from the extras menu, together with its 'Takes effect after a restart' note
+replace_once("PortOptionsDialog.cs", "\t\tAddWidget(mLazyLoadingCheckbox);\n", "", "no Low Memory Mode checkbox widget")
+replace_once("PortOptionsDialog.cs", "\t\tmLazyLoadingCheckbox.SetVisible(visible);\n", "\t\tmLazyLoadingCheckbox.SetVisible(false);\n", "Low Memory Mode checkbox hidden")
+replace_once("PortOptionsDialog.cs", "mPCPegSizeCheckbox.Layout(4611, mLazyLoadingCheckbox, 0, 5 + Res.FONT_SMALL.GetHeight() + 2, 0, 0);", "mPCPegSizeCheckbox.Layout(4611, mCheckForUpdatesCheckbox, 0, 5, 0, 0);", "close the gap left by the removed checkbox")
+replace_once("PortOptionsDialog.cs", "\t\t\tg.DrawString(mRestartLabel, thunderCheckbox.mX + (thunderCheckbox.mWidth - font.StringWidth(mRestartLabel)) / 2, thunderCheckbox.mY + thunderCheckbox.mHeight + font.GetAscent() + 2);\n", "", "no restart note")
+
+
+# ---- r33: DataWriter (replay recording) leaked one tiny array per value written
+replace_once("DataWriter.cs", "\tpublic void WriteBytes(byte[] theData)\n\t{\n\t\tWriteBytes(theData, 0, theData.Length);\n\t}", "\tpublic void WriteBytes(byte[] theData)\n\t{\n\t\tWriteBytes(theData, 0, theData.Length);\n\t\tNativeHost.FreeBytes(theData);\n\t}", "DataWriter.WriteBytes(byte[]) frees its temp")
+replace_once("DataWriter.cs", "\t\tWriteBytes(new byte[1] { theByte }, 0, 1);", "\t\tbyte[] aTmp = new byte[1] { theByte };\n\t\tWriteBytes(aTmp, 0, 1);\n\t\tNativeHost.FreeBytes(aTmp);", "WriteByte frees")
+replace_once("DataWriter.cs", "\t\t\t\tWriteBytes(new byte[1], 0, 1);", "\t\t\t\tbyte[] aTmp = new byte[1];\n\t\t\t\tWriteBytes(aTmp, 0, 1);\n\t\t\t\tNativeHost.FreeBytes(aTmp);", "WriteBit frees")
+
+# ---- r33: floating score text and speech bubbles drew into a new offscreen render target every time and never released it
+# (no GC here); the GPU ran out of render targets after ~45 and the process was killed
+replace_once("FloatingTextMgr.cs", "\tpublic void Clear()\n\t{\n\t\tmTexts.Clear();\n\t}", "\tprivate static void FreeText(FloatingText theText)\n\t{\n\t\tif (theText.mTextImage != null)\n\t\t{\n\t\t\ttheText.mTextImage.Dispose();\n\t\t\ttheText.mTextImage = null;\n\t\t}\n\t}\n\n\tpublic void Clear()\n\t{\n\t\tfor (int k = 0; k < mTexts.Count; k++)\n\t\t{\n\t\t\tFreeText(mTexts[k]);\n\t\t}\n\t\tmTexts.Clear();\n\t}", "FloatingTextMgr.Clear frees images")
+replace_once("FloatingTextMgr.cs", "\t\t\t\tmTexts.RemoveAt(i);\n\t\t\t\tbreak;", "\t\t\t\tFreeText(mTexts[i]);\n\t\t\t\tmTexts.RemoveAt(i);\n\t\t\t\tbreak;", "EraseText frees image")
+replace_once("FloatingTextMgr.cs", "\t\t\tif (!mTexts[num].Update())\n\t\t\t{\n\t\t\t\tmTexts.RemoveAt(num);", "\t\t\tif (!mTexts[num].Update())\n\t\t\t{\n\t\t\t\tFreeText(mTexts[num]);\n\t\t\t\tmTexts.RemoveAt(num);", "expired text frees image")
+replace_once("SpeechBubble.cs", "\t\t\tMemoryImage memoryImage = new MemoryImage();\n\t\t\tmemoryImage.Create(extents.mWidth + num4, num5 + extents.mHeight);", "\t\t\tif (mImage != null)\n\t\t\t{\n\t\t\t\tmImage.Dispose();\n\t\t\t\tmImage = null;\n\t\t\t}\n\t\t\tMemoryImage memoryImage = new MemoryImage();\n\t\t\tmemoryImage.Create(extents.mWidth + num4, num5 + extents.mHeight);", "SpeechBubble releases the previous image")
+
+# ---- r34: the Peggle Extreme / Peggle WoW menu themes are hidden
+replace_once("PortOptionsDialog.cs", 'new string[6] { "Time-based", "Last Played", "Peggle", "Peggle Nights", "Peggle Extreme", "Peggle WoW" }', 'new string[4] { "Time-based", "Last Played", "Peggle", "Peggle Nights" }', "menu theme list: no Extreme / WoW")
+replace_once("PortOptionsDialog.cs", "public ThunderCheckbox[] mMenuThemeChecks = new ThunderCheckbox[6];", "public ThunderCheckbox[] mMenuThemeChecks = new ThunderCheckbox[4];", "menu theme checkboxes: 4")
+replace_once("ThunderballApp.cs", "if (mMenuTheme < 0 || mMenuTheme >= 6)", "if (mMenuTheme < 0 || mMenuTheme >= 4)", "a saved Extreme/WoW theme falls back to Time-based")
+# CheckForFever allocated a 2-element array per call
+replace_once("Board.cs", "\t\tif (physObj == null && array[0] == null && array[1] == null)\n\t\t{\n\t\t\treturn false;\n\t\t}", "\t\tif (physObj == null && array[0] == null && array[1] == null)\n\t\t{\n\t\t\tNativeHost.FreePhysObjs(array);\n\t\t\treturn false;\n\t\t}", "CheckForFever frees its array (early return)")
+replace_once("Board.cs", "\t\tcollisionMgr.mIgnorePegs = false;\n\t\treturn flag2;", "\t\tcollisionMgr.mIgnorePegs = false;\n\t\tNativeHost.FreePhysObjs(array);\n\t\treturn flag2;", "CheckForFever frees its array")
+
+# r35: time-of-day theme: night until 7:30 AM and from 7 PM; Last Played never shows Extreme/WoW art; Extreme/WoW quick-play levels unlocked
+replace_once("ThunderballApp.cs", "\t\tif (mLocalTime.Hour > 18)\n\t\t{\n\t\t\tmNightsMode = true;\n\t\t}", "\t\tif (IsNightTime(mLocalTime))\n\t\t{\n\t\t\tmNightsMode = true;\n\t\t}", "start-up night check uses IsNightTime (night until 7:30 AM)")
+replace_once("ThunderballApp.cs", "mTimeNights = DateTime.Now.Hour > 18;", "mTimeNights = IsNightTime(DateTime.Now);", "theme switch night check")
+replace_once("ThunderballApp.cs", "\tpublic bool GetMenuThemeExtreme()\n", "\tpublic static bool IsNightTime(DateTime t)\n\t{\n\t\tint m = t.Hour * 60 + t.Minute;\n\t\treturn m >= 18 * 60 || m < 7 * 60 + 30;\n\t}\n\n\tpublic bool GetMenuThemeExtreme()\n", "IsNightTime helper")
+replace_once("ThunderballApp.cs", "if (mMenuTheme == 4 || (mMenuTheme == 1 && mLastPlayedExtreme))", "if (mMenuTheme == 4)", "Last Played ignores Extreme")
+replace_once("ThunderballApp.cs", "if (mMenuTheme == 5 || (mMenuTheme == 1 && mLastPlayedWoW))", "if (mMenuTheme == 5)", "Last Played ignores WoW")
+replace_once("ThunderballApp.cs", "\t\tcase 1:\n\t\t\treturn mLastPlayedNights;", "\t\tcase 1:\n\t\t\treturn mLastPlayedNights && !mLastPlayedWoW && !mLastPlayedExtreme;", "Last Played after WoW/Extreme = original Peggle menu")
+replace_once("PlayerInfo.cs", "\t\t\tif (bonusPage == null || !bonusPage.IsAdventureStage(theStage))\n\t\t\t{\n\t\t\t\treturn true;\n\t\t\t}", "\t\t\tif (bonusPage == null || !bonusPage.IsAdventureStage(theStage) || bonusPage.mLogoCel == 5 || bonusPage.mLogoCel == 6)\n\t\t\t{\n\t\t\t\treturn true;\n\t\t\t}", "Extreme/WoW adventure levels always unlocked in Quick Play")
+
+
+# r35: SortedSet.GetViewBetween built a leaked O(n) snapshot per call (172k leaked vectors, 24 MB) -> binary search; expired Effects are freed (delayed)
+replace_once("CollisionMgr.cs", "\t\tforeach (CollisionPair item in mPairs.GetViewBetween(theCur, mPairs.Max))\n\t\t{\n\t\t\tif (CollisionPairComparer.Instance.Compare(item, theCur) > 0)\n\t\t\t{\n\t\t\t\ttheNext = item;\n\t\t\t\treturn true;\n\t\t\t}\n\t\t}\n\t\ttheNext = default;\n\t\treturn false;", "\t\treturn NativeHost.NextAfterPair(mPairs, theCur, out theNext);", "NextPair: binary search instead of a leaked GetViewBetween copy")
+_p = find("EffectMgr.cs"); _t = read(_p)
+_old = "list.RemoveAt(num2);\n"
+if _t.count(_old) == 2:
+    _t = _t.replace(_old, "list.RemoveAt(num2);\n\t\t\t\t\t\tBury(effect);\n")
+    _t = _t.replace("\tpublic int PriorityToList(int thePriority)", "\tpublic void Bury(Effect theEffect)\n\t{\n\t}\n\n\tpublic int PriorityToList(int thePriority)", 1)
+    write(_p, _t); print("applied EffectMgr.cs: expired effects are freed after a delay")
+else:
+    print("NOT APPLIED EffectMgr.cs Bury"); failed += 1
+
+
+# r36: free per-call StringBuilders (comma formatting, StrFormat, WriteString) and the per-frame fever-light arrays
+replace_once("CFormat.cs", "\t\treturn stringBuilder.ToString();", "\t\tstring __r = stringBuilder.ToString();\n\t\tNativeHost.FreeStringBuilder(stringBuilder);\n\t\treturn __r;", "CFormat frees its StringBuilder")
+replace_once("SexyUtil.cs", "\t\tif (!flag)\n\t\t{\n\t\t\treturn stringBuilder.ToString();\n\t\t}\n\t\treturn \"-\" + stringBuilder;", "\t\tstring __r = (flag ? \"-\" : \"\") + stringBuilder.ToString();\n\t\tNativeHost.FreeStringBuilder(stringBuilder);\n\t\treturn __r;", "CommaSeperate frees its StringBuilder")
+replace_once("Graphics.cs", "\t\tstring theString3 = stringBuilder.ToString();\n\t\tif (drawString)", "\t\tstring theString3 = stringBuilder.ToString();\n\t\tNativeHost.FreeStringBuilder(stringBuilder);\n\t\tif (drawString)", "WriteString frees its StringBuilder")
+replace_once("InterfaceMgr.cs", "\t\tif (mFeverCount == 0)\n\t\t{\n\t\t\treturn;\n\t\t}\n\t\tint num7 = 150;", "\t\tNativeHost.FreeInts(array);\n\t\tNativeHost.FreeInts(array2);\n\t\tif (mFeverCount == 0)\n\t\t{\n\t\t\treturn;\n\t\t}\n\t\tint num7 = 150;", "DrawFeverLights frees its two int arrays")
+
+
+# r36 (more leaks from the r35 alloc_sites): Array.Resize orphaned arrays (runtime fix, below), per-update SexyTransform2D, Gun guide arrays
+replace_once("Effect.cs", "\t\t\t\tif (tRect.Contains((int)sexyVector.x, (int)sexyVector.y))\n\t\t\t\t{\n\t\t\t\t\tflag = true;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t}\n", "\t\t\t\tif (tRect.Contains((int)sexyVector.x, (int)sexyVector.y))\n\t\t\t\t{\n\t\t\t\t\tflag = true;\n\t\t\t\t\tbreak;\n\t\t\t\t}\n\t\t\t}\n\t\t\tNativeHost.FreeTransform2D(sexyTransform2D);\n", "UpdateExtremeFever frees its transform")
+_p = find("Gun.cs"); _t = read(_p)
+if _t.count("SexyVector2[] array = new SexyVector2[1];") == 2:
+    _t = _t.replace("SexyVector2[] array = new SexyVector2[1];", "SexyVector2[] array = sGuideTmp;")
+    _t = _t.replace("\tpublic List<SexyVector2> mGuidePoints = new List<SexyVector2>();", "\tprivate static SexyVector2[] sGuideTmp = new SexyVector2[1];\n\n\tpublic List<SexyVector2> mGuidePoints = new List<SexyVector2>();", 1)
+    write(_p, _t); print("applied Gun.cs: guide arrays reuse one static array")
+else:
+    print("NOT APPLIED Gun.cs guide arrays"); failed += 1
+
+
+# ---- r42: big art sheets are kept as compressed copies (platform/peggle_texpack.cpp). The first load makes one on the Vita, later loads
+# skip the PNG decode. Only the two paths that end in a texture are touched; LoadBits callers (which read pixels) are not.
+_fp = find("ImageFileLoader.cs"); _ft = read(_fp)
+_a = _ft.find("\tpublic static Texture2D Load(GraphicsDevice theDevice, string thePath)")
+_b = _ft.find("\tprivate static void ExtrudeEdges(")
+_old = _ft[_a:_b] if 0 <= _a < _b else ""
+if _old.count("val.SetData<uint>(array); NativeHost.FreePixels(array);") != 2 or _old.count("ExtrudeEdges(array, theWidth, theHeight, theRects);") != 1 or "public static Texture2D LoadAtlas(" not in _old:
+    print("NOT APPLIED ImageFileLoader.cs: compressed copies of big sheets"); failed += 1
+else:
+    _new = """	public static Texture2D Load(GraphicsDevice theDevice, string thePath)
+	{
+		string aFile = ContentFS.ResolveImage(thePath);
+		string aMask = null;
+		if (aFile != null)
+		{
+			aMask = FindAlphaMask(thePath);
+			Texture2D aPacked = NativeHost.LoadPacked(theDevice, aFile, aMask, 0u);
+			if (aPacked != null)
+			{
+				return aPacked;
+			}
+		}
+		uint[] array = LoadBits(theDevice, thePath, out var theWidth, out var theHeight, out var thePremultiplied);
+		if (array == null)
+		{
+			return null;
+		}
+		if (!thePremultiplied)
+		{
+			Premultiply(array);
+		}
+		return Upload(theDevice, aFile, aMask, 0u, array, theWidth, theHeight);
+	}
+
+	public static Texture2D LoadAtlas(GraphicsDevice theDevice, string thePath, List<Rectangle> theRects)
+	{
+		string aFile = ContentFS.ResolveImage(thePath);
+		string aMask = null;
+		uint aSalt = RectSalt(theRects);
+		if (aFile != null)
+		{
+			aMask = FindAlphaMask(thePath);
+			Texture2D aPacked = NativeHost.LoadPacked(theDevice, aFile, aMask, aSalt);
+			if (aPacked != null)
+			{
+				return aPacked;
+			}
+		}
+		uint[] array = LoadBits(theDevice, thePath, out var theWidth, out var theHeight, out var thePremultiplied);
+		if (array == null)
+		{
+			return null;
+		}
+		ExtrudeEdges(array, theWidth, theHeight, theRects);
+		if (!thePremultiplied)
+		{
+			Premultiply(array);
+		}
+		return Upload(theDevice, aFile, aMask, aSalt, array, theWidth, theHeight);
+	}
+
+	// uploads finished pixels (and frees them); a big sheet is compressed and saved for next time
+	private static Texture2D Upload(GraphicsDevice theDevice, string theFile, string theMask, uint theSalt, uint[] thePixels, int theW, int theH)
+	{
+		Texture2D val = null;
+		if (theFile != null)
+		{
+			val = NativeHost.StorePacked(theDevice, theFile, theMask, theSalt, thePixels, theW, theH);
+		}
+		if (val == null)
+		{
+			val = new Texture2D(theDevice, theW, theH, false, (SurfaceFormat)0);
+			val.SetData<uint>(thePixels);
+		}
+		NativeHost.FreePixels(thePixels);
+		return val;
+	}
+
+	// the edge extrusion of an atlas depends on its cell rectangles, so they are part of a saved copy's identity
+	private static uint RectSalt(List<Rectangle> theRects)
+	{
+		uint aHash = 2166136261u;
+		for (int k = 0; k < theRects.Count; k++)
+		{
+			Rectangle r = theRects[k];
+			aHash = (aHash ^ (uint)r.X) * 16777619u;
+			aHash = (aHash ^ (uint)r.Y) * 16777619u;
+			aHash = (aHash ^ (uint)r.Width) * 16777619u;
+			aHash = (aHash ^ (uint)r.Height) * 16777619u;
+		}
+		return aHash;
+	}
+
+"""
+    write(_fp, _ft[:_a] + _new + _ft[_b:])
+    print("applied ImageFileLoader.cs: compressed copies of big sheets")
+
+
+# ---- r37-r42: PS3-style main menu: pill mode buttons, layered button-prompt footer and PlayStation button art for text prompts.
+# The native PS3 images are loaded at run time from <data>/assets/images/ps3menu/ (bigmenubutton + _.gif, bigmenuglow, help_bar,
+# help_slider + _.gif, help_buttons + _.gif; optional Trigger-L1/R1/L2/R2.png). The old menu stays if GetImage returns null.
+
+# a new file: PlayStation buttons by name, e.g. PSButtons.DrawText(g, font, "Press {Cross} to continue", x, centreY, scale, iconSize)
+_PSBUTTONS = """using System;
+
+namespace Sexy;
+
+// PlayStation button art from the PS3 version, usable in any prompt:
+//   PSButtons.DrawText(g, font, "Press {Cross} to continue", theX, theCenterY, 0.5f, 36);
+// Names: {Cross} {Circle} {Square} {Triangle} {Start} {DPad} {L1} {R1} {L2} {R2}
+// The text colour is whatever was last set with g.SetColor. One line only (no word wrapping).
+public static class PSButtons
+{
+	// help_buttons: 8 columns of 40x40 (cross, circle, square, triangle, start, RB, LB, d-pad)
+	private const int SHEET_CELL = 40;
+
+	private static Image sSheet;
+
+	private static Image sL1;
+
+	private static Image sR1;
+
+	private static Image sL2;
+
+	private static Image sR2;
+
+	public static void Load(ThunderballApp theApp)
+	{
+		if (sSheet == null)
+		{
+			sSheet = theApp.GetImage("images/ps3menu/help_buttons", commitBits: true);
+		}
+		if (sL1 == null)
+		{
+			sL1 = theApp.GetImage("images/ps3menu/Trigger-L1", commitBits: true);
+		}
+		if (sR1 == null)
+		{
+			sR1 = theApp.GetImage("images/ps3menu/Trigger-R1", commitBits: true);
+		}
+		if (sL2 == null)
+		{
+			sL2 = theApp.GetImage("images/ps3menu/Trigger-L2", commitBits: true);
+		}
+		if (sR2 == null)
+		{
+			sR2 = theApp.GetImage("images/ps3menu/Trigger-R2", commitBits: true);
+		}
+	}
+
+	public static bool IsLoaded()
+	{
+		return sSheet != null;
+	}
+
+	private static int SheetColumn(string theName)
+	{
+		if (theName == "Cross")
+		{
+			return 0;
+		}
+		if (theName == "Circle")
+		{
+			return 1;
+		}
+		if (theName == "Square")
+		{
+			return 2;
+		}
+		if (theName == "Triangle")
+		{
+			return 3;
+		}
+		if (theName == "Start")
+		{
+			return 4;
+		}
+		if (theName == "DPad")
+		{
+			return 7;
+		}
+		return -1;
+	}
+
+	private static Image ButtonImage(string theName)
+	{
+		if (SheetColumn(theName) >= 0)
+		{
+			return sSheet;
+		}
+		if (theName == "L1")
+		{
+			return sL1;
+		}
+		if (theName == "R1")
+		{
+			return sR1;
+		}
+		if (theName == "L2")
+		{
+			return sL2;
+		}
+		if (theName == "R2")
+		{
+			return sR2;
+		}
+		return null;
+	}
+
+	// Draws one button centred on (theCenterX, theCenterY), theSize units square. False if the name or its art is missing.
+	public static bool DrawButton(Graphics g, string theName, int theCenterX, int theCenterY, int theSize)
+	{
+		Image image = ButtonImage(theName);
+		if (image == null)
+		{
+			return false;
+		}
+		int num = SheetColumn(theName);
+		TRect theSrcRect = new TRect(0, 0, image.mWidth, image.mHeight);
+		if (num >= 0)
+		{
+			theSrcRect = new TRect(num * SHEET_CELL, 0, SHEET_CELL, SHEET_CELL);
+		}
+		g.SetColorizeImages(colorizeImages: false);
+		Stretch(g, image, new TRect(theCenterX - theSize / 2, theCenterY - theSize / 2, theSize, theSize), theSrcRect);
+		return true;
+	}
+
+	public static int TextWidth(Font theFont, string theText, float theScale, int theIconSize)
+	{
+		return DrawText(null, theFont, theText, 0, 0, theScale, theIconSize);
+	}
+
+	// Draws text with {Name} tokens replaced by buttons, left edge at theX, centred on theCenterY. Returns the width.
+	// With g == null nothing is drawn (measuring).
+	public static int DrawText(Graphics g, Font theFont, string theText, int theX, int theCenterY, float theScale, int theIconSize)
+	{
+		int num = theX;
+		int num2 = 0;
+		while (num2 < theText.Length)
+		{
+			int num3 = theText.IndexOf('{', num2);
+			int num4 = -1;
+			if (num3 >= 0)
+			{
+				num4 = theText.IndexOf('}', num3);
+			}
+			string text = "";
+			bool flag = false;
+			int num5 = theText.Length;
+			if (num4 >= 0)
+			{
+				text = theText.Substring(num3 + 1, num4 - num3 - 1);
+				flag = ButtonImage(text) != null;
+				num5 = (flag ? num3 : (num4 + 1));
+			}
+			if (num5 > num2)
+			{
+				string text2 = theText.Substring(num2, num5 - num2);
+				if (g != null)
+				{
+					g.SetFont(theFont);
+					g.SetColorizeImages(colorizeImages: true);
+					g.SetScale(theScale, theScale, num, theCenterY);
+					g.DrawString(text2, num, theCenterY + theFont.GetCenteredHeight() / 2 + Sexy.Layout.THUNDER_BUTTON_SINGLE_LINE_TEXT_OFFSET_Y);
+					g.SetScale(1f);
+					g.SetColorizeImages(colorizeImages: false);
+				}
+				num += (int)((float)theFont.StringWidth(text2) * theScale);
+			}
+			if (flag)
+			{
+				if (g != null)
+				{
+					DrawButton(g, text, num + theIconSize / 2, theCenterY, theIconSize);
+				}
+				num += theIconSize;
+				num2 = num4 + 1;
+			}
+			else
+			{
+				num2 = num5;
+			}
+		}
+		return num - theX;
+	}
+
+	// draws the part theSrcRect of an image into theDestRect
+	public static void Stretch(Graphics g, Image theImage, TRect theDestRect, TRect theSrcRect)
+	{
+@STRETCH@	}
+}
+"""
+_gfx = read(find("Graphics.cs"))
+if re.search(r"void\s+DrawImage\(\s*Image\s+\w+\s*,\s*TRect\s+\w+\s*,\s*TRect\s+\w+\s*\)", _gfx):
+    _stretch = "\t\tg.DrawImage(theImage, theDestRect, theSrcRect);\n"
+    _how = "DrawImage(image, destRect, srcRect)"
+else:
+    _stretch = ("\t\tg.SetScale((float)theDestRect.mWidth / (float)theSrcRect.mWidth, (float)theDestRect.mHeight / (float)theSrcRect.mHeight, theDestRect.mX, theDestRect.mY);\n"
+                "\t\tg.DrawImage(theImage, theDestRect.mX, theDestRect.mY, theSrcRect);\n"
+                "\t\tg.SetScale(1f);\n")
+    _how = "SetScale fallback (no DrawImage(image, destRect, srcRect) found)"
+    for _sig in re.findall(r"public[^\n(]*\bDrawImage\([^\n]*\)", _gfx):
+        print("  Graphics.cs has:", _sig.strip())
+write(os.path.join(os.path.dirname(find("MainMenu.cs")), "PSButtons.cs"), _PSBUTTONS.replace("@STRETCH@", _stretch))
+print(f"applied PSButtons.cs: PS3 menu: new file, stretched drawing uses {_how}")
+
+# The footer labels use the help dialogs' body font. It is read from the game's own source: the file that holds the
+# "...fire button..." help text (a *Help*.cs file first), taking the font set on a graphics object closest before that text.
+# To force a font, put its name here, e.g. "FONT_PLAIN".
+PS3_FOOTER_FONT_OVERRIDE = ""
+
+
+def _ps3_help_font():
+    sources = {}
+    for dp, _, fns in os.walk(out_root):
+        for fn in sorted(fns):
+            if fn.endswith(".cs") and fn not in ("Res.cs", "MainMenu.cs", "ThunderButton.cs", "PSButtons.cs"):
+                with open(os.path.join(dp, fn), encoding="utf-8-sig", errors="replace") as f:
+                    sources[os.path.join(dp, fn)] = f.read()
+    phrase = re.compile(r"fire(?:\s|\\n)+button", re.I)
+
+    def rank(path):
+        hit = phrase.search(sources[path])
+        helpish = "help" in os.path.basename(path).lower()
+        full = bool(re.search(r"Touch(?:\s|\\n)+the(?:\s|\\n)+fire(?:\s|\\n)+button(?:\s|\\n)+to(?:\s|\\n)+fire", sources[path], re.I))
+        return (not (helpish and hit), not full, not helpish, not hit, path)
+
+    files = sorted((p for p in sources if phrase.search(sources[p]) or "help" in os.path.basename(p).lower()), key=rank)
+    res = [os.path.join(dp, "Res.cs") for dp, _, fns in os.walk(out_root) if "Res.cs" in fns]
+    res_text = open(res[0], encoding="utf-8-sig", errors="replace").read() if res else ""
+    chosen = None
+    for path in files:
+        t = sources[path]
+        refs = []   # (position, font, set on a graphics object?)
+        for m in re.finditer(r"(?:(\w+)\.SetFont\(\s*)?(?:\(Font\)\s*)?(?:Sexy\.)?\bRes(?:ID)?\.(?:GetFontByID\(\s*ResID\.)?(FONT_\w+)", t):
+            target = (m.group(1) or "").lower()
+            on_graphics = bool(target) and (target in ("g", "g2") or "graphics" in target)
+            refs.append((m.start(), m.group(2), on_graphics))
+        refs = [r for r in refs if re.search(r"\b" + r[1] + r"\b", res_text)]
+        if not refs:
+            continue
+        hit = phrase.search(t)
+        anchor = hit.start() if hit else 0
+        print(f"  help font search in {os.path.basename(path)}" + (" (has the fire button text)" if hit else "") + ":")
+        for pos, name, on_graphics in refs:
+            line = t.count("\n", 0, pos) + 1
+            print(f"    line {line}: {name}" + (" (graphics)" if on_graphics else ""))
+        if chosen is None:
+            def score(r):
+                pos, name, on_graphics = r
+                fancy = any(w in name for w in ("GRAD", "BUTTON", "HEADER", "TITLE"))
+                return (fancy, not on_graphics, pos > anchor, abs(pos - anchor))
+            chosen = (min(refs, key=score)[1], os.path.basename(path))
+        if hit:
+            break
+    return chosen
+
+
+if PS3_FOOTER_FONT_OVERRIDE:
+    _footer = (PS3_FOOTER_FONT_OVERRIDE, "PS3_FOOTER_FONT_OVERRIDE")
+else:
+    _footer = _ps3_help_font()
+if _footer:
+    _footer_body = f"\t\tFont font = Res.{_footer[0]};\n\t\treturn font ?? PS3Font();\n"
+    print(f"PS3 menu: FOOTER FONT = {_footer[0]} (from {_footer[1]})")
+else:
+    _footer_body = "\t\treturn PS3Font();\n"
+    print("PS3 menu: FOOTER FONT NOT FOUND, the footer keeps the button font")
+# for the menu sounds: which button/hover sounds this version of the game declares
+for _dp, _, _fns in os.walk(out_root):
+    if "Res.cs" in _fns:
+        _ids = sorted(set(re.findall(r"\bSOUND_\w*(?:BUTTON|MOUSE|CLICK|OVER|HOVER|SELECT|FLIP|MOVE)\w*", open(os.path.join(_dp, "Res.cs"), encoding="utf-8-sig", errors="replace").read())))
+        print("PS3 menu: menu-like sounds declared in Res.cs:", ", ".join(_ids) or "none")
+
+# MainMenu.cs
+replace_once("MainMenu.cs", """using Microsoft.Xna.Framework;
+""", """using System.IO;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Audio;
+""", "PS3 menu: usings for the hover sound")
+replace_once("MainMenu.cs", """		mStatsButton = SexyUtil.MakeButton(6, this, SexyAppBase.Loc("Stats"));
+""", """		mStatsButton = SexyUtil.MakeButton(6, this, SexyAppBase.Loc("Stats"));
+		if (mPS3Menu)
+		{
+			// the menu plays one click itself (PS3StartPress), so no button adds its own
+			mAdventureButton.SetClickSound(-1);
+			mQuickPlayButton.SetClickSound(-1);
+			mDuelButton.SetClickSound(-1);
+			mChallengeButton.SetClickSound(-1);
+			mQuitButton.SetClickSound(-1);
+			mReplaysButton.SetClickSound(-1);
+			mOptionsButton.SetClickSound(-1);
+			mStatsButton.SetClickSound(-1);
+		}
+""", "PS3 menu: no per-button click sounds")
+replace_once("MainMenu.cs", """			mApp.PlaySample(Res.SOUND_BUTTON1);
+""", """			if (!mPS3Menu)
+			{
+				mApp.PlaySample(Res.SOUND_BUTTON1);
+			}
+""", "PS3 menu: Not You link clicks once")
+replace_once("MainMenu.cs", """	private int mUltrawideShiftR;
+""", """	private int mUltrawideShiftR;
+
+	// PS3-style menu, in 960x640 layout units
+	private const int PS3_PILL_W = 316;
+
+	private const int PS3_PILL_H = 83;
+
+	private const int PS3_PILL_TOP = 27;
+
+	private const int PS3_PILL_GAP = 25;
+
+	private const int PS3_PILL_SHIFT_X = 80;
+
+	private const int PS3_ROW_DROP = 13;
+
+	// footer: prompts start this far from the left edge; the icons get an extra nudge, the label sits lower
+	private const int PS3_PROMPT_X = 101;
+
+	private const int PS3_ICON_NUDGE_X = 2;
+
+	private const int PS3_TEXT_DROP = 2;
+
+	// label size: 0.46 of the button font's height, whichever font draws it
+	private const float PS3_PROMPT_TEXT_SCALE = 0.46f;
+
+	private const int PS3_PRESS_TICKS = 18;
+
+	private const int PS3_HOLD_TICKS = 40;
+
+	private bool mPS3Menu;
+
+	// hover sound: mouseoverV1 is a C. The orange buttons have fixed notes; the other menu buttons step through a tune
+	private const int PS3_TUNE_RESET_SECONDS = 3;
+
+	// semitones above C for the first 30 melody notes of Ode to Joy:
+	// E E F G  G F E D  C C D E  E D D    E E F G  G F E D  C C D E  D C C
+	private static readonly int[] sPS3Tune = new int[30]
+	{
+		4, 4, 5, 7, 7, 5, 4, 2, 0, 0, 2, 4, 4, 2, 2,
+		4, 4, 5, 7, 7, 5, 4, 2, 0, 0, 2, 4, 2, 0, 0
+	};
+
+	private int mPS3TuneStep;     // index of the next note in sPS3Tune
+
+	private long mPS3TuneStamp;   // when the tune last advanced
+
+	private int mPS3Hover;   // id + 1 of the highlighted button, 0 for none
+
+	private static SoundEffect sPS3HoverSound;
+
+	private static bool sPS3HoverTried;
+
+	private ThunderButton mPS3Pressed;
+
+	private int mPS3PressTicks;
+
+	private bool mPS3PressFired;
+
+	private bool mPS3PressRunning;
+
+	private static Image sPS3PillImage;
+
+	private static Image sPS3GlowImage;
+
+	private static Image sPS3BarImage;
+
+	private static Image sPS3SliderImage;
+""", "PS3 menu: constants and fields")
+replace_once("MainMenu.cs", """		Image theImage = (mNightsMode ? Res.IMAGE_DLG_BUTTON_PURPLE : Res.IMAGE_DLG_BUTTON_BLUE);
+""", """		if (sPS3PillImage == null)
+		{
+			sPS3PillImage = mApp.GetImage("images/ps3menu/bigmenubutton", commitBits: true);
+		}
+		if (sPS3GlowImage == null)
+		{
+			sPS3GlowImage = mApp.GetImage("images/ps3menu/bigmenuglow", commitBits: true);
+		}
+		if (sPS3BarImage == null)
+		{
+			sPS3BarImage = mApp.GetImage("images/ps3menu/help_bar", commitBits: true);
+		}
+		if (sPS3SliderImage == null)
+		{
+			sPS3SliderImage = mApp.GetImage("images/ps3menu/help_slider", commitBits: true);
+		}
+		PSButtons.Load(mApp);
+		mPS3Menu = sPS3PillImage != null && sPS3GlowImage != null && sPS3BarImage != null && sPS3SliderImage != null && PSButtons.IsLoaded();
+		Image theImage = (mNightsMode ? Res.IMAGE_DLG_BUTTON_PURPLE : Res.IMAGE_DLG_BUTTON_BLUE);
+""", "PS3 menu: load the native art, keep the old menu without it")
+replace_once("MainMenu.cs", """		mDuelButton = MakeModeButton(theImage, 2, "DUEL");
+""", """		mDuelButton = MakeModeButton(theImage, 2, mPS3Menu ? "MASTER DUEL" : "DUEL");
+""", "PS3 menu: Duel -> Master Duel")
+replace_once("MainMenu.cs", """		int theX = Sexy.Layout.MAINMENU_VERTICAL_BUTTONS_X + SexyUtil.gGutterWidth * 2;
+		int num3 = mAdventureButton.mHeight;
+		int num4 = (Sexy.Layout.SCREEN_HEIGHT - num3 * 5) / 6;
+		int num5 = num4;
+""", """		int theX = Sexy.Layout.MAINMENU_VERTICAL_BUTTONS_X + SexyUtil.gGutterWidth * 2 - (mPS3Menu ? PS3_PILL_SHIFT_X : 0);
+		int num3 = mAdventureButton.mHeight;
+		int num4 = (mPS3Menu ? PS3_PILL_GAP : ((Sexy.Layout.SCREEN_HEIGHT - num3 * 5) / 6));
+		int num5 = (mPS3Menu ? PS3_PILL_TOP : num4);
+""", "PS3 menu: pill positions")
+replace_once("MainMenu.cs", """		int theY = mQuitButton.mY + mQuitButton.mHeight - mStatsButton.mHeight;
+""", """		int theY = mQuitButton.mY + mQuitButton.mHeight - mStatsButton.mHeight + (mPS3Menu ? PS3_ROW_DROP : 0);
+""", "PS3 menu: orange row keeps its height")
+replace_once("MainMenu.cs", """		return new ThunderButton(theImage, theId, this)
+		{
+""", """		ThunderButton thunderButton = new ThunderButton(theImage, theId, this)
+		{
+""", "PS3 menu: MakeModeButton keeps the button")
+replace_once("MainMenu.cs", """			mDownRect = new TRect(0, num / 2, theWidth, num / 2)
+		};
+	}
+""", """			mDownRect = new TRect(0, num / 2, theWidth, num / 2)
+		};
+		if (mPS3Menu)
+		{
+			thunderButton.mPillImage = sPS3PillImage;
+			thunderButton.mPillGlowImage = sPS3GlowImage;
+			thunderButton.mPillFont = PS3Font();
+			thunderButton.mPillNights = mNightsMode;
+			thunderButton.mWidth = PS3_PILL_W;
+			thunderButton.mHeight = PS3_PILL_H;
+		}
+		return thunderButton;
+	}
+
+	private Font PS3Font()
+	{
+		Font font = (mNightsMode ? Res.FONT_OVERLOAD24GRAD_PURPLE : Res.FONT_OVERLOAD24GRAD_BLUE);
+		return font ?? Res.FONT_OVERLOAD24GRAD_ORANGE;
+	}
+
+	// footer in layers: the pipe, then one slider per prompt, then its button and label
+	private void DrawPS3Footer(Graphics g)
+	{
+		int num = (mWidth - mApp.mWidth) / 2;
+		ThunderDialog.GetWindowMargins(out var theLeft, out var theRight);
+		int num2 = num - theLeft;
+		int num3 = mHeight - 76;
+		Graphics graphics = g.Create();
+		graphics.ClearClipRect();
+		graphics.SetColorizeImages(colorizeImages: false);
+		PSButtons.Stretch(graphics, sPS3BarImage, new TRect(num2, num3, mApp.mWidth + theLeft + theRight, 76), new TRect(0, 0, sPS3BarImage.mWidth, sPS3BarImage.mHeight));
+		int theX = DrawPS3Prompt(graphics, "Cross", "SELECT", num2 + PS3_PROMPT_X, num3);
+		DrawPS3Prompt(graphics, "Circle", "QUIT", theX, num3);
+	}
+
+	// the white body font of the help dialogs (chosen by the build from the game's help screen)
+	private Font PS3FooterFont()
+	{
+@FOOTERFONT@	}
+
+	// help_slider is 190x72 art drawn at 0.95: socket end (source x 0-64), stretched tube (64-126), end ring (126-156).
+	// It sits 8 units above the pipe. Returns where the next prompt starts.
+	private int DrawPS3Prompt(Graphics g, string theButton, string theText, int theX, int theBarY)
+	{
+		Font font = PS3FooterFont();
+		float num5 = PS3_PROMPT_TEXT_SCALE * (float)PS3Font().GetCenteredHeight() / (float)Math.Max(1, font.GetCenteredHeight());
+		int num = theBarY - 8;
+		int num2 = theX + 63;
+		int num3 = PSButtons.TextWidth(font, theText, num5, 0);
+		int num4 = Math.Max(8, num2 + num3 + 6 - (theX + 61));
+		g.SetColorizeImages(colorizeImages: false);
+		PSButtons.Stretch(g, sPS3SliderImage, new TRect(theX, num, 61, 68), new TRect(0, 0, 64, 72));
+		PSButtons.Stretch(g, sPS3SliderImage, new TRect(theX + 61, num, num4, 68), new TRect(64, 0, 62, 72));
+		PSButtons.Stretch(g, sPS3SliderImage, new TRect(theX + 61 + num4, num, 29, 68), new TRect(126, 0, 30, 72));
+		PSButtons.DrawButton(g, theButton, theX + 33 + PS3_ICON_NUDGE_X, num + 27, 38);
+		g.SetColor(SexyUtil.MakeColor(16777215));
+		// the second term cancels DrawText's scaled line offset, so the baseline moves by exactly PS3_TEXT_DROP
+		int num6 = num + 27 + PS3_TEXT_DROP + (int)((float)Sexy.Layout.THUNDER_BUTTON_SINGLE_LINE_TEXT_OFFSET_Y * (PS3_PROMPT_TEXT_SCALE - num5));
+		PSButtons.DrawText(g, font, theText, num2, num6, num5, 0);
+		return theX + 61 + num4 + 29 - 3;
+	}
+
+	private ThunderButton PS3PillFor(int theId)
+	{
+		switch (theId)
+		{
+		case 0:
+			return mAdventureButton;
+		case 1:
+			return mQuickPlayButton;
+		case 2:
+			return mDuelButton;
+		case 3:
+			return mChallengeButton;
+		case 8:
+			return mQuitButton;
+		default:
+			return null;
+		}
+	}
+
+	// A pill lights up first and acts a moment later, so the press can be seen. True: do nothing now.
+	private bool PS3StartPress(int theId)
+	{
+		if (mPS3PressRunning)
+		{
+			return false;
+		}
+		if (mPS3Pressed != null && !mPS3PressFired)
+		{
+			return true;
+		}
+		mApp.PlaySample(Res.SOUND_BUTTON1);
+		ThunderButton thunderButton = PS3PillFor(theId);
+		if (thunderButton == null)
+		{
+			return false;
+		}
+		if (mPS3Pressed != null)
+		{
+			mPS3Pressed.mPillPressed = false;
+		}
+		mPS3Pressed = thunderButton;
+		thunderButton.mPillPressed = true;
+		mPS3PressTicks = PS3_PRESS_TICKS;
+		mPS3PressFired = false;
+		return true;
+	}
+
+	// Replays, Options, Stats
+	private bool PS3IsOrange(int theId)
+	{
+		if (theId >= 4)
+		{
+			return theId <= 6;
+		}
+		return false;
+	}
+
+	// semitones above C for a switch onto this button
+	private int PS3HoverNote(int theId)
+	{
+		switch (theId)
+		{
+		case 4:
+			return 7;    // Replays: G
+		case 5:
+			return 9;    // Options: A
+		case 6:
+			return 11;   // Stats: B
+		}
+		long num = System.Diagnostics.Stopwatch.GetTimestamp();
+		if (num - mPS3TuneStamp > PS3_TUNE_RESET_SECONDS * System.Diagnostics.Stopwatch.Frequency)
+		{
+			mPS3TuneStep = 0;
+		}
+		mPS3TuneStamp = num;
+		int result = sPS3Tune[mPS3TuneStep];
+		mPS3TuneStep = (mPS3TuneStep + 1) % sPS3Tune.Length;
+		return result;
+	}
+
+	private int PS3HighlightedId()
+	{
+		if (MenuNav.IsHighlighted(mAdventureButton))
+		{
+			return 0;
+		}
+		if (MenuNav.IsHighlighted(mQuickPlayButton))
+		{
+			return 1;
+		}
+		if (MenuNav.IsHighlighted(mDuelButton))
+		{
+			return 2;
+		}
+		if (MenuNav.IsHighlighted(mChallengeButton))
+		{
+			return 3;
+		}
+		if (MenuNav.IsHighlighted(mReplaysButton))
+		{
+			return 4;
+		}
+		if (MenuNav.IsHighlighted(mOptionsButton))
+		{
+			return 5;
+		}
+		if (MenuNav.IsHighlighted(mStatsButton))
+		{
+			return 6;
+		}
+		if (MenuNav.IsHighlighted(mQuitButton))
+		{
+			return 8;
+		}
+		if (MenuNav.IsHighlighted(mChangeUserLink))
+		{
+			return 9;
+		}
+		if (MenuNav.IsHighlighted(mMoreGamesButton))
+		{
+			return 10;
+		}
+		return -1;
+	}
+
+	// plays when the highlight moves from one menu button to another
+	private void PS3UpdateHover()
+	{
+		if (mApp.GetDialogCount() > 0 || mApp.mHelpScreen != null)
+		{
+			mPS3Hover = 0;
+			return;
+		}
+		int num = PS3HighlightedId() + 1;
+		if (PS3IsOrange(num - 1))
+		{
+			mPS3TuneStep = 0;
+		}
+		if (num != 0 && mPS3Hover != 0 && num != mPS3Hover)
+		{
+			PS3PlayHover(num - 1);
+		}
+		mPS3Hover = num;
+	}
+
+	private void PS3PlayHover(int theId)
+	{
+		if (!sPS3HoverTried)
+		{
+			sPS3HoverTried = true;
+			string text = Path.Combine(ContentFS.Root, "sounds/mouseoverV1.wav");
+			try
+			{
+				if (File.Exists(text))
+				{
+					FileStream fileStream = File.OpenRead(text);
+					sPS3HoverSound = SoundEffect.FromStream(fileStream);
+					fileStream.Dispose();
+				}
+				else
+				{
+					Debug.Log(DebugType.Error, "PS3 menu: no hover sound at " + text);
+				}
+			}
+			catch (Exception ex)
+			{
+				Debug.Log(DebugType.Error, "PS3 menu: hover sound failed to load: " + ex.Message);
+			}
+		}
+		if (sPS3HoverSound != null)
+		{
+			// XNA pitch is in octaves
+			// louder than the file on purpose (default 2.5 times, loader.cfg hover_volume); SoundEffect.MasterVolume already follows the effects slider
+			sPS3HoverSound.Play(NativeHost.HoverVolume(), (float)PS3HoverNote(theId) / 12f, 0f);
+		}
+	}
+
+	private void PS3UpdatePress()
+	{
+		if (mPS3Pressed == null)
+		{
+			return;
+		}
+		if (mApp.GetDialogCount() > 0 || mApp.mHelpScreen != null)
+		{
+			if (mPS3PressFired)
+			{
+				mPS3PressTicks = 1;
+			}
+			return;
+		}
+		mPS3PressTicks--;
+		if (mPS3PressTicks > 0)
+		{
+			return;
+		}
+		ThunderButton thunderButton = mPS3Pressed;
+		if (mPS3PressFired)
+		{
+			thunderButton.mPillPressed = false;
+			mPS3Pressed = null;
+			return;
+		}
+		mPS3PressFired = true;
+		mPS3PressTicks = PS3_HOLD_TICKS;
+		mPS3PressRunning = true;
+		ButtonDepress(thunderButton.mId);
+		mPS3PressRunning = false;
+	}
+""".replace("@FOOTERFONT@", _footer_body), "PS3 menu: pill setup, layered footer, press delay, hover sound")
+replace_once("MainMenu.cs", """			DrawIPhone(g);
+		}
+""", """			DrawIPhone(g);
+			if (mPS3Menu)
+			{
+				DrawPS3Footer(g);
+			}
+		}
+""", "PS3 menu: draw the footer")
+replace_once("MainMenu.cs", """			mSunCounter++;
+			MarkDirty();
+		}
+	}
+""", """			mSunCounter++;
+			MarkDirty();
+		}
+		if (mPS3Menu)
+		{
+			PS3UpdatePress();
+			PS3UpdateHover();
+		}
+	}
+""", "PS3 menu: run a pressed pill's action")
+replace_once("MainMenu.cs", """	public void ButtonDepress(int theId)
+	{
+		if (HandleControlClick(theId))
+""", """	public void ButtonDepress(int theId)
+	{
+		if (mPS3Menu && PS3StartPress(theId))
+		{
+			return;
+		}
+		if (HandleControlClick(theId))
+""", "PS3 menu: delay pill actions")
+replace_once("MainMenu.cs", """			if (flag)
+			{
+				MenuNav.Select(GetNavEntry(selected, NavAction.Left, navCluster));
+			}
+""", """			if (flag && mPS3Menu)
+			{
+				MenuNav.Select(mOptionsButton);
+			}
+			else if (flag)
+			{
+				MenuNav.Select(GetNavEntry(selected, NavAction.Left, navCluster));
+			}
+""", "PS3 menu: More Games + Left stays on Options")
+replace_once("MainMenu.cs", """	bool INavHandler.NavAction(NavAction theAction)
+	{
+""", """	bool INavHandler.NavAction(NavAction theAction)
+	{
+		if (theAction == NavAction.Back && mPS3Menu && mApp.GetDialogCount() == 0 && mApp.mHelpScreen == null)
+		{
+			ButtonDepress(8);
+			return true;
+		}
+""", "PS3 menu: Circle presses Quit")
+
+# ThunderButton.cs
+replace_once("ThunderButton.cs", """	public bool mNavNoHighlight;
+""", """	public bool mNavNoHighlight;
+
+	public Image mPillImage;
+
+	public Image mPillGlowImage;
+
+	public Font mPillFont;
+
+	public bool mPillPressed;
+
+	public bool mPillNights;
+""", "PS3 menu: pill fields")
+replace_once("ThunderButton.cs", """		if (!mDraw)
+		{
+			return;
+		}
+		g.SetColorizeImages(colorizeImages: true);
+""", """		if (!mDraw)
+		{
+			return;
+		}
+		if (mPillImage != null)
+		{
+			DrawPill(g);
+			return;
+		}
+		g.SetColorizeImages(colorizeImages: true);
+""", "PS3 menu: pill buttons use DrawPill")
+replace_once("ThunderButton.cs", """	public override void Draw(Graphics g)
+	{
+""", """	// bigmenubutton: three 90x60 rows (normal, light blue, green; selected and pressed both use light blue). The round ends keep their shape, the middle stretches.
+	private void DrawPill(Graphics g)
+	{
+		bool flag = mPillPressed || (mIsDown && mIsOver);
+		bool flag2 = flag || MenuNav.IsHighlighted(this);
+		int num = (flag2 ? 1 : 0);
+		int theAlpha = (int)(mFadeAlpha * 255f);
+		// bigmenuglow goes mostly behind the pill and faintly over it, which softens the dark rim on the bright day sky
+		int num2 = (int)((180f + 75f * MenuNav.GlowPulse) * mFadeAlpha);
+		if (flag2)
+		{
+			DrawPillGlow(g, num2 * 3 / 4);
+		}
+		g.SetColorizeImages(colorizeImages: true);
+		g.SetColor(SexyUtil.MakeColor(16777215, theAlpha));
+		DrawThreeSlice(g, mPillImage, new TRect(0, 0, mWidth, mHeight), new TRect(0, num * 60, 90, 60), 32);
+		if (flag2)
+		{
+			DrawPillGlow(g, num2 * 2 / 5);
+		}
+		int num4 = mPillFont.StringWidth(mOverlayText);
+		float num5 = Math.Min(0.91f, (float)(mWidth - 56) / (float)Math.Max(1, num4));
+		g.SetFont(mPillFont);
+		g.SetColorizeImages(colorizeImages: true);
+		g.SetScale(num5, num5, mWidth / 2, mHeight / 2);
+		int num6 = (mWidth - num4) / 2;
+		int num7 = mHeight / 2 + mPillFont.GetCenteredHeight() / 2 + Sexy.Layout.THUNDER_BUTTON_SINGLE_LINE_TEXT_OFFSET_Y;
+		// r48: the label is a colour multiply at rest (226 grey). While hovered the multiply rises to 255 and, near the peak of the pulse, a faint additive pass of the SAME text (no offset, so no halo) lifts the grey underside of the gradient towards white. The additive strength comes from alpha, not colour, because the font's own layers ignore the colour for that pass.
+		int num8 = (flag2 ? (int)(236f + 19f * MenuNav.TextPulse) : 226);
+		g.SetColor(SexyUtil.MakeColor((num8 << 16) | (num8 << 8) | num8, theAlpha));
+		g.DrawString(mOverlayText, num6, num7);
+		if (flag2)
+		{
+			int aLift = (int)(MenuNav.TextPulse * MenuNav.TextPulse * 26f * mFadeAlpha);
+			if (aLift > 0)
+			{
+				g.SetDrawMode(Graphics_DrawMode.DRAWMODE_ADDITIVE);
+				g.SetColor(SexyUtil.MakeColor(16777215, aLift));
+				g.DrawString(mOverlayText, num6, num7);
+				g.SetDrawMode(Graphics_DrawMode.DRAWMODE_NORMAL);
+			}
+		}
+		g.SetColor(SexyUtil.MakeColor(16777215, theAlpha));
+		g.SetScale(1f);
+		g.SetColorizeImages(colorizeImages: false);
+	}
+
+	// bigmenuglow is 147x118, centred on a 90x60 button
+	private void DrawPillGlow(Graphics g, int theAlpha)
+	{
+		int num = mHeight * 57 / 60;
+		int num2 = mHeight * 58 / 60;
+		Graphics graphics = g.Create();
+		graphics.ClearClipRect();
+		graphics.SetDrawMode(Graphics_DrawMode.DRAWMODE_ADDITIVE);
+		graphics.SetColorizeImages(colorizeImages: true);
+		graphics.SetColor(SexyUtil.MakeColor(16777215, theAlpha));
+		DrawThreeSlice(graphics, mPillGlowImage, new TRect(-num / 2, -num2 / 2, mWidth + num, mHeight + num2), new TRect(0, 0, 147, 118), 61);
+		graphics.SetDrawMode(Graphics_DrawMode.DRAWMODE_NORMAL);
+	}
+
+	private static void DrawThreeSlice(Graphics g, Image theImage, TRect theDestRect, TRect theSrcRect, int theCap)
+	{
+		int num = theCap * theDestRect.mHeight / theSrcRect.mHeight;
+		PSButtons.Stretch(g, theImage, new TRect(theDestRect.mX, theDestRect.mY, num, theDestRect.mHeight), new TRect(theSrcRect.mX, theSrcRect.mY, theCap, theSrcRect.mHeight));
+		PSButtons.Stretch(g, theImage, new TRect(theDestRect.mX + num, theDestRect.mY, theDestRect.mWidth - num * 2, theDestRect.mHeight), new TRect(theSrcRect.mX + theCap, theSrcRect.mY, theSrcRect.mWidth - theCap * 2, theSrcRect.mHeight));
+		PSButtons.Stretch(g, theImage, new TRect(theDestRect.mX + theDestRect.mWidth - num, theDestRect.mY, num, theDestRect.mHeight), new TRect(theSrcRect.mX + theSrcRect.mWidth - theCap, theSrcRect.mY, theCap, theSrcRect.mHeight));
+	}
+
+	public override void Draw(Graphics g)
+	{
+""", "PS3 menu: DrawPill")
+replace_once("ThunderButton.cs", """using Microsoft.Xna.Framework;
+""", """using System;
+using Microsoft.Xna.Framework;
+""", "PS3 menu: using System")
+
+
+# ---- r43: leaks found in the soak-test logs (no GC here). Each fix only frees what nothing else can still reach, or reuses it.
+# DataReader: every ReadLong/ReadShort/ReadFloat/ReadDouble allocated a scratch byte[] and dropped it (replays, saves, level loads)
+for _n, _t, _c in (("ReadLong", "int", "ToInt32"), ("ReadShort", "short", "ToInt16"), ("ReadFloat", "float", "ToSingle"), ("ReadDouble", "double", "ToDouble")):
+    _sz = {"ToInt32": 4, "ToInt16": 2, "ToSingle": 4, "ToDouble": 8}[_c]
+    replace_once("DataReader.cs", f"\t\tReadBytes(array, 0, {_sz});\n\t\treturn BitConverter.{_c}(array, 0);",
+                 f"\t\tReadBytes(array, 0, {_sz});\n\t\t{_t} aVal = BitConverter.{_c}(array, 0);\n\t\tNativeHost.FreeBytes(array);\n\t\treturn aVal;", f"DataReader.{_n} frees its scratch array")
+# AIMgr.UpdateOneFrame: three snapshot arrays per simulated frame
+replace_once("AIMgr.cs", "\t\t\tarray[i].Update();\n\t\t}\n\t\tmCollisionMgr.Update(collectCollisions: true);", "\t\t\tarray[i].Update();\n\t\t}\n\t\tNativeHost.FreePhysObjs(array);\n\t\tmCollisionMgr.Update(collectCollisions: true);", "AIMgr frees moving-object snapshot")
+replace_once("AIMgr.cs", "\t\tCollisionInfo[] array3 = mCollisionMgr.mCollisionInfo.ToArray();", "\t\tNativeHost.FreeBalls(array2);\n\t\tCollisionInfo[] array3 = mCollisionMgr.mCollisionInfo.ToArray();", "AIMgr frees ball snapshot")
+replace_once("AIMgr.cs", "\t\t\tNotifyCollision(collisionInfo.mBall, collisionInfo.mObj);\n\t\t}\n\t}", "\t\t\tNotifyCollision(collisionInfo.mBall, collisionInfo.mObj);\n\t\t}\n\t\tNativeHost.FreeCollisions(array3);\n\t}", "AIMgr frees collision snapshot")
+# AI balls keep a position list for the path overlay (about 4 KB each); only the best/partner ball's path is ever drawn, and the lists are dropped with Clear()
+replace_once("AIMgr.cs", "\t\tmBestBall = null;\n\t\tmAimBall = null;\n\t\tmPartnerBall = null;\n\t\tmBalls.Clear();",
+             "\t\tmBestBall = null;\n\t\tmAimBall = null;\n\t\tmPartnerBall = null;\n\t\tforeach (Ball aBall in mBalls)\n\t\t{\n\t\t\tAIBall aAI = (AIBall)aBall;\n\t\t\tif (aAI.mPath != null)\n\t\t\t{\n\t\t\t\tNativeHost.FreeVec2List(aAI.mPath);\n\t\t\t\taAI.mPath = null;\n\t\t\t}\n\t\t}\n\t\tmBalls.Clear();", "AIMgr.Clear frees the path lists of the balls it drops")
+replace_once("AIMgr.cs", "\t\tforeach (SexyVector2 item in mBestBall.mPath)", "\t\tif (mBestBall.mPath != null)\n\t\tforeach (SexyVector2 item in mBestBall.mPath)", "AIMgr.Draw: best ball path may be freed")
+replace_once("AIMgr.cs", "\t\tforeach (SexyVector2 item2 in mPartnerBall.mPath)", "\t\tif (mPartnerBall.mPath != null)\n\t\tforeach (SexyVector2 item2 in mPartnerBall.mPath)", "AIMgr.Draw: partner ball path may be freed")
+replace_once("AIBall.cs", "\t\t\tmPath.Add(new SexyVector2(mX, mY));", "\t\t\tmPath?.Add(new SexyVector2(mX, mY));", "AIBall.Update tolerates a freed path")
+# LogicMgr: one BallPosInfo per ball per update was allocated and dropped; recycle them instead
+regex_all("LogicMgr.cs", r"(?m)^(\t+)mBallPositions\.Clear\(\);", r"\1ClearBallPositions();", "ball positions are recycled on Clear", expect=4)
+replace_once("LogicMgr.cs", "\tpublic List<BallPosInfo> mBallPositions = new List<BallPosInfo>();", "\tpublic List<BallPosInfo> mBallPositions = new List<BallPosInfo>();\n\n\tprivate static List<BallPosInfo> sBallPosPool = new List<BallPosInfo>();\n\n\tprivate void ClearBallPositions()\n\t{\n\t\tfor (int aPos = 0; aPos < mBallPositions.Count; aPos++)\n\t\t{\n\t\t\tsBallPosPool.Add(mBallPositions[aPos]);\n\t\t}\n\t\tmBallPositions.Clear();\n\t}", "LogicMgr ball-position pool")
+replace_once("LogicMgr.cs", "\t\t\t\t\tBallPosInfo ballPosInfo = new BallPosInfo();\n\t\t\t\t\tmBallPositions.Add(ballPosInfo);", "\t\t\t\t\tBallPosInfo ballPosInfo;\n\t\t\t\t\tif (sBallPosPool.Count != 0)\n\t\t\t\t\t{\n\t\t\t\t\t\tballPosInfo = sBallPosPool[sBallPosPool.Count - 1];\n\t\t\t\t\t\tsBallPosPool.RemoveAt(sBallPosPool.Count - 1);\n\t\t\t\t\t\tballPosInfo.mWritten = false;\n\t\t\t\t\t}\n\t\t\t\t\telse\n\t\t\t\t\t{\n\t\t\t\t\t\tballPosInfo = new BallPosInfo();\n\t\t\t\t\t}\n\t\t\t\t\tmBallPositions.Add(ballPosInfo);", "ball positions come from the pool")
+replace_once("LogicMgr.cs", "\t\t\t\t\tmBallPositions.RemoveAt(mBallPositions.Count - 1);", "\t\t\t\t\tsBallPosPool.Add(mBallPositions[mBallPositions.Count - 1]);\n\t\t\t\t\tmBallPositions.RemoveAt(mBallPositions.Count - 1);", "removed ball positions go back to the pool")
+# UpdateWrapAroundBall copied the ball list every update only to find that nothing needs wrapping
+replace_once("LogicMgr.cs", "\tpublic void UpdateWrapAroundBall()\n\t{\n", "\tpublic void UpdateWrapAroundBall()\n\t{\n\t\tbool aAny = false;\n\t\tforeach (Ball aBall in mBoard.mBalls)\n\t\t{\n\t\t\tif (aBall.mFlag11C && aBall.mY - aBall.mRadius > (float)mBoard.mBoardRect.mHeight)\n\t\t\t{\n\t\t\t\taAny = true;\n\t\t\t\tbreak;\n\t\t\t}\n\t\t}\n\t\tif (!aAny)\n\t\t{\n\t\t\treturn;\n\t\t}\n", "UpdateWrapAroundBall only copies the list when a ball needs wrapping")
+# Board: scratch list rebuilt every CreateLayers, and the temporary ball of the fever look-ahead
+replace_once("Board.cs", "\tpublic void CreateLayers()\n\t{", "\tprivate static List<KeyValuePair<float, PhysObj>> sCreateLayersTmp = new List<KeyValuePair<float, PhysObj>>();\n\n\tpublic void CreateLayers()\n\t{", "CreateLayers scratch list")
+replace_once("Board.cs", "\t\tList<KeyValuePair<float, PhysObj>> list = new List<KeyValuePair<float, PhysObj>>();\n\t\tforeach (PhysObj mPhysObj in mPhysObjs)", "\t\tList<KeyValuePair<float, PhysObj>> list = sCreateLayersTmp;\n\t\tlist.Clear();\n\t\tforeach (PhysObj mPhysObj in mPhysObjs)", "CreateLayers reuses the scratch list")
+replace_once("Board.cs", "\t\tcollisionMgr.mIgnorePegs = false;\n\t\tNativeHost.FreePhysObjs(array);\n\t\treturn flag2;", "\t\tcollisionMgr.mIgnorePegs = false;\n\t\tNativeHost.FreePhysObjs(array);\n\t\tNativeHost.FreeBall(ball);\n\t\treturn flag2;", "CheckForFever frees its look-ahead ball")
+# Replay recording: the writer that falls off the two-slot list was never released
+replace_once("DataWriter.cs", "\tpublic byte[] GetDataPtr()", "\tpublic void ReleaseMemory()\n\t{\n\t\tif (mFile == null && mData != null)\n\t\t{\n\t\t\tNativeHost.FreeBytes(mData);\n\t\t\tmData = null;\n\t\t\tmDataLen = 0;\n\t\t\tmCapacity = 0;\n\t\t}\n\t}\n\n\tpublic byte[] GetDataPtr()", "DataWriter.ReleaseMemory")
+replace_once("Board.cs", "\t\tif (mReplayWriters.Count > 1)\n\t\t{\n\t\t\tmReplayWriters.RemoveAt(0);\n\t\t}", "\t\tif (mReplayWriters.Count > 1)\n\t\t{\n\t\t\tDataWriter aOld = mReplayWriters[0];\n\t\t\tmReplayWriters.RemoveAt(0);\n\t\t\tif (aOld != null && aOld != mReplayRestorePoint && aOld != mReplayUnused)\n\t\t\t{\n\t\t\t\taOld.ReleaseMemory();\n\t\t\t}\n\t\t}", "GetReplayPoint releases the dropped writer's buffer")
+# Gun: float[8] per CalcPoints and a linked-list node per aim change
+replace_once("Gun.cs", "\t\tmBall?.SetAbsPos(mBallX, mBallY);\n\t\tCalcBoundingBox();", "\t\tNativeHost.FreeFloats(array);\n\t\tmBall?.SetAbsPos(mBallX, mBallY);\n\t\tCalcBoundingBox();", "CalcPoints frees its array")
+replace_once("Gun.cs", "public LinkedList<KeyValuePair<float, int>> mAngleHistory = new LinkedList<KeyValuePair<float, int>>();", "public List<KeyValuePair<float, int>> mAngleHistory = new List<KeyValuePair<float, int>>();", "aim history is a List")
+regex_all("Gun.cs", r"mAngleHistory\.Last\.Value\.Key", "mAngleHistory[mAngleHistory.Count - 1].Key", "aim history Last", expect=1)
+regex_all("Gun.cs", r"mAngleHistory\.First\.Value\.Value", "mAngleHistory[0].Value", "aim history First", expect=2)
+regex_all("Gun.cs", r"mAngleHistory\.RemoveFirst\(\)", "mAngleHistory.RemoveAt(0)", "aim history RemoveFirst", expect=1)
+regex_all("Gun.cs", r"mAngleHistory\.AddLast\(", "mAngleHistory.Add(", "aim history AddLast", expect=1)
+# small per-frame temporaries
+replace_once("InterfaceMgr.cs", "\t\tTransform theTransform = new Transform();\n\t\tint num12 = 255;", "\t\tTransform theTransform = Transform.GetTemp();\n\t\tint num12 = 255;", "DrawFrontContents uses a pooled transform")
+replace_once("CharacterMgr.cs", "\t\t\t}\n\t\t\tflag = num2 > 0;\n\t\t\tbreak;\n\t\t}\n\t\t}\n\t\tmPowerupActive = flag;", "\t\t\t}\n\t\t\tNativeHost.FreeInts(array);\n\t\t\tflag = num2 > 0;\n\t\t\tbreak;\n\t\t}\n\t\t}\n\t\tmPowerupActive = flag;", "CalcPowerupActive frees its array")
+replace_once("EndLevelDialog.cs", "\t\tif (num2 == 0)\n\t\t{\n\t\t\treturn;\n\t\t}\n\t\tswitch (i)", "\t\tNativeHost.FreeInts(array);\n\t\tNativeHost.FreeInts(array2);\n\t\tif (num2 == 0)\n\t\t{\n\t\t\treturn;\n\t\t}\n\t\tswitch (i)", "UpdateStats frees its arrays")
+
+
+# ---- r44: end credits (StoryScreen) fireworks: a Particle per spark was dropped without being freed (~130k left over after one credits run)
+replace_once("StoryScreen.cs", "\tprivate static int GetParticleDuration()", "\tprivate static List<Particle> sParticlePool = new List<Particle>();\n\n\tprivate static Particle NewParticle()\n\t{\n\t\tParticle aParticle;\n\t\tif (sParticlePool.Count != 0)\n\t\t{\n\t\t\taParticle = sParticlePool[sParticlePool.Count - 1];\n\t\t\tsParticlePool.RemoveAt(sParticlePool.Count - 1);\n\t\t\taParticle.mX = 0f;\n\t\t\taParticle.mY = 0f;\n\t\t\taParticle.mVelX = 0f;\n\t\t\taParticle.mVelY = 0f;\n\t\t\taParticle.mUpdateCnt = 0;\n\t\t\taParticle.mDuration = 0;\n\t\t\taParticle.mType = 0;\n\t\t\taParticle.mColor = 0;\n\t\t}\n\t\telse\n\t\t{\n\t\t\taParticle = new Particle();\n\t\t}\n\t\treturn aParticle;\n\t}\n\n\tprivate static int GetParticleDuration()", "StoryScreen particle pool")
+regex_all("StoryScreen.cs", r"Particle particle = new Particle\(\);", "Particle particle = NewParticle();", "StoryScreen particles come from the pool", expect=3)
+replace_once("StoryScreen.cs", "\t\t\tmParticles[j] = mParticles[mParticles.Count - 1];\n\t\t\tmParticles.RemoveAt(mParticles.Count - 1);", "\t\t\tsParticlePool.Add(particle2);\n\t\t\tmParticles[j] = mParticles[mParticles.Count - 1];\n\t\t\tmParticles.RemoveAt(mParticles.Count - 1);", "expired particles go back to the pool")
+replace_once("StoryScreen.cs", "\t\tmParticles.Clear();\n\t\tbase.Dispose();", "\t\tfor (int aP = 0; aP < mParticles.Count; aP++)\n\t\t{\n\t\t\tsParticlePool.Add(mParticles[aP]);\n\t\t}\n\t\tmParticles.Clear();\n\t\tbase.Dispose();", "Dispose returns the particles to the pool")
+
+# ---- r44: every Board.GetSyncPoint (replay snapshot) left its DataSync (two dictionaries + an own reader/writer) behind
+replace_once("DataSync.cs", "\tpublic DataReader GetReader()", "\tpublic void Release()\n\t{\n\t\tNativeHost.FreeSyncIds(mRefCountToId);\n\t\tNativeHost.FreeSyncObjs(mIdToRefCount);\n\t\tNativeHost.FreeDataReader(mOwnReader);\n\t\tNativeHost.FreeDataWriter(mOwnWriter);\n\t}\n\n\tpublic DataReader GetReader()", "DataSync.Release")
+replace_once("Board.cs", "\t\tdataSync.SyncPointers();\n\t\treturn dataWriter;", "\t\tdataSync.SyncPointers();\n\t\tdataSync.Release();\n\t\treturn dataWriter;", "GetSyncPoint releases its DataSync")
+
+# ---- r44: d-pad aims like the left stick (own speed slider); the right stick takes over the d-pad's old tap-and-repeat nudge, with no initial delay
+def _T(s): return s.replace("    ", "\t")
+replace_once("ThunderballApp.cs", "\tpublic int mPadAimSpeed = 50;", _T("    public int mPadAimSpeed = 68;   // r44: default 1.4x (2.5^(68/50-1)); a saved value still wins\n\n    public int mDPadAimSpeed = 50;   // r44: d-pad aim, default 1.0x"), "pad aim defaults")
+replace_once("ThunderballApp.cs", "\t\tmPadAimSpeed = Math.Clamp(mPadAimSpeed, 0, 100);\n", _T("        mPadAimSpeed = Math.Clamp(mPadAimSpeed, 0, 100);\n        RegistryReadInteger(\"DPadAimSpeed\", ref mDPadAimSpeed);\n        mDPadAimSpeed = Math.Clamp(mDPadAimSpeed, 0, 100);\n").replace("        ", "\t\t",1) if False else "\t\tmPadAimSpeed = Math.Clamp(mPadAimSpeed, 0, 100);\n\t\tRegistryReadInteger(\"DPadAimSpeed\", ref mDPadAimSpeed);\n\t\tmDPadAimSpeed = Math.Clamp(mDPadAimSpeed, 0, 100);\n", "read saved d-pad speed")
+replace_once("ThunderballApp.cs", "\tpublic float GetPadAimScale()", _T("    public void SetDPadAimSpeed(int theSpeed)\n    {\n        mDPadAimSpeed = Math.Clamp(theSpeed, 0, 100);\n        RegistryWriteInteger(\"DPadAimSpeed\", mDPadAimSpeed);\n    }\n\n    public float GetDPadAimScale()\n    {\n        return (float)Math.Pow(2.5, (double)mDPadAimSpeed / 50.0 - 1.0);\n    }\n\n    public float GetPadAimScale()"), "d-pad scale")
+# options dialog: second slider under the stick one
+replace_once("PortOptionsDialog.cs", "\tpublic ThunderSlider mPadAimSlider;", "\tpublic ThunderSlider mPadAimSlider;\n\n\tpublic ThunderSlider mDPadAimSlider;\n\n\tpublic string mDPadAimLabel;", "d-pad slider fields")
+replace_once("PortOptionsDialog.cs", "\t\tAddWidget(mPadAimSlider);\n", _T("        AddWidget(mPadAimSlider);\n        mDPadAimLabel = SexyAppBase.Loc(\"D-Pad Aim\");\n        mDPadAimSlider = new ThunderSlider(\"\", 17, this);\n        mDPadAimSlider.SetValue((double)mApp.mDPadAimSpeed / 100.0);\n        UpdateDPadAimLabel();\n        AddWidget(mDPadAimSlider);\n").replace("        ","\t\t",0), "d-pad slider created")
+replace_once("PortOptionsDialog.cs", "\t\tmPadAimSlider.SetVisible(visible);\n", "\t\tmPadAimSlider.SetVisible(visible);\n\t\tmDPadAimSlider.SetVisible(visible);\n", "d-pad slider page visibility")
+regex_all("PortOptionsDialog.cs", r"(\t\tmPadAimSlider\.Resize\(([^\n]*)\);\n)", lambda m: m.group(1) + "\t\tmDPadAimSlider.Resize(mPadAimSlider.mX, mPadAimSlider.mY + mPadAimSlider.mHeight, mPadAimSlider.mWidth, mPadAimSlider.mHeight);\n", "d-pad slider below the stick slider", expect=1)
+replace_once("PortOptionsDialog.cs", "\t\t\tUpdatePadAimLabel();\n\t\t}\n\t}\n", "\t\t\tUpdatePadAimLabel();\n\t\t}\n\t\telse if (theId == 17)\n\t\t{\n\t\t\tmApp.SetDPadAimSpeed((int)Math.Round(theVal * 100.0));\n\t\t\tUpdateDPadAimLabel();\n\t\t}\n\t}\n\n\tprivate void UpdateDPadAimLabel()\n\t{\n\t\tmDPadAimSlider.mLabel = $\"{mDPadAimLabel} {mApp.GetDPadAimScale():0.0}x\";\n\t\tMarkDirty();\n\t}\n", "d-pad slider value handler")
+# board: d-pad adds to the same continuous aim; right stick nudges
+replace_once("Board.cs", "\tprivate int mPadRightHeld;", "\tprivate int mPadRightHeld;\n\n\tprivate bool mPadRStickLeft;\n\n\tprivate bool mPadRStickRight;\n\n\tprivate int mPadRStickLeftHeld;\n\n\tprivate int mPadRStickRightHeld;\n\n\tprivate int mPadDPadDir;\n\n\tprivate float mPadDPadAim;\n\n\tprivate float mPadDPadRamp;\n\n\tprivate int mPadDPadHeld;\n\n\tprivate int mPadDPadHeldDir;", "right stick nudge state")
+_bt = read(find("Board.cs"))
+_a = _bt.find("\t\tmPadAim = (flag ? (left.X * 1f)")
+_e = "mPadRight = (byte)num3 != 0;"
+_b = _bt.find(_e, _a)
+if _a < 0 or _b < 0:
+    print("NOT APPLIED Board.cs: d-pad aim block not found"); failed += 1
+else:
+    _blk = _bt[_a:_b+len(_e)]
+    _new = _T("""        GamePadDPad dPad = thePad.DPad;
+        GamePadButtons buttons = thePad.Buttons;
+        float aDPadDir = 0f;
+        if ((int)dPad.Left == 1)
+        {
+            aDPadDir -= 1f;
+        }
+        if ((int)dPad.Right == 1)
+        {
+            aDPadDir += 1f;
+        }
+        mPadAim = (flag ? (left.X * 1f) : (left.X * Math.Abs(left.X) * 8f * mApp.GetPadAimScale()));
+        mPadDPadDir = (int)aDPadDir;
+        mPadDPadAim = (flag ? aDPadDir : (aDPadDir * 8f * mApp.GetDPadAimScale()));
+        mPadLeft = (int)buttons.LeftShoulder == 1;
+        mPadRight = (int)buttons.RightShoulder == 1;
+        Vector2 aRightStick = thePad.ThumbSticks.Right;
+        mPadRStickLeft = aRightStick.X < -0.5f;
+        mPadRStickRight = aRightStick.X > 0.5f;""")
+    write(find("Board.cs"), _bt.replace(_blk, _new))
+    print("applied Board.cs: d-pad continuous aim + right stick nudge flags")
+replace_once("Board.cs", "\tprivate void UpdatePCArrowSteps()\n\t{\n\t\tint num = HeldStep(mPadLeft, ref mPadLeftHeld);\n\t\tint num2 = HeldStep(mPadRight, ref mPadRightHeld);", _T("    private void UpdateDPadTap()\n    {\n        int aDir = (mInputEnabled ? mPadDPadDir : 0);\n        if (aDir == 0 || aDir != mPadDPadHeldDir)\n        {\n            mPadDPadHeld = 0;\n        }\n        mPadDPadHeldDir = aDir;\n        mPadDPadRamp = 0f;\n        if (aDir == 0)\n        {\n            return;\n        }\n        mPadDPadHeld++;\n        if (!mApp.mDPadTapDelay)\n        {\n            mPadDPadRamp = 1f;\n        }\n        else if (mPadDPadHeld == 1)\n        {\n            mLogicMgr.MouseWheel(aDir);\n        }\n        else if (mPadDPadHeld > 20)\n        {\n            mPadDPadRamp = Math.Min(1f, (float)(mPadDPadHeld - 20) / 30f);\n        }\n    }\n\n    private int FastHeldStep(bool theDown, ref int theHeld)\n    {\n        if (!mInputEnabled || !theDown)\n        {\n            theHeld = 0;\n            return 0;\n        }\n        theHeld++;\n        if (theHeld == 1 || (theHeld - 1) % 3 == 0)\n        {\n            return 1;\n        }\n        return 0;\n    }\n\n    private void UpdatePCArrowSteps()\n    {\n        UpdateDPadTap();\n        int num = HeldStep(mPadLeft, ref mPadLeftHeld) + FastHeldStep(mPadRStickLeft, ref mPadRStickLeftHeld);\n        int num2 = HeldStep(mPadRight, ref mPadRightHeld) + FastHeldStep(mPadRStickRight, ref mPadRStickRightHeld);"), "right stick nudge steps (no delay)")
+replace_once("Board.cs", "\t\tmPadLeft = (mPadRight = (mPadFFwd = false));", "\t\tmPadLeft = (mPadRight = (mPadFFwd = false));\n\t\tmPadRStickLeft = (mPadRStickRight = false);\n\t\tmPadDPadDir = 0;\n\t\tmPadDPadAim = 0f;\n\t\tmPadDPadRamp = 0f;", "release clears the right stick")
+replace_once("Board.cs", "\t\tif (mPadAim != 0f)\n\t\t{\n\t\t\tmLogicMgr.MouseWheel(mPadAim);\n\t\t}", "\t\tfloat aPadTotal = mPadAim + mPadDPadAim * mPadDPadRamp;\n\t\tif (aPadTotal != 0f)\n\t\t{\n\t\t\tmLogicMgr.MouseWheel(aPadTotal);\n\t\t}", "d-pad aim applies only once it counts as held")
+
+# ---- r44: every return to the main menu reloaded CharDialog (2048x2048 DXT5, ~490 ms in the r43 log); CharacterDialog loads it itself when opened (CharacterDialog.cs:78)
+replace_once("ThunderballApp.cs", "\t\t\tLoadGroup(\"Sunglow\", Res.ExtractSunglowResources);\n\t\t}\n\t\tLoadGroup(\"CharSelect\", Res.ExtractCharSelectResources);\n", "\t\t\tLoadGroup(\"Sunglow\", Res.ExtractSunglowResources);\n\t\t}\n\t\tif (!mLazyResourceLoading)\n\t\t{\n\t\t\tLoadGroup(\"CharSelect\", Res.ExtractCharSelectResources);\n\t\t}\n", "main menu no longer loads the character select sheet")
+replace_once("MainMenu.cs", " || !mResourceManager.IsGroupLoaded(\"CharSelect\"))", " || (!mApp.mLazyResourceLoading && !mResourceManager.IsGroupLoaded(\"CharSelect\")))", "main menu does not require the character select sheet")
+
+# ---- r44b: d-pad tap delay setting, Extra Options re-layout (PC Peg Size top left, D-PAD Tap Delay bottom left; the stubbed Check for Updates is hidden)
+replace_once("ThunderballApp.cs", "\tpublic int mDPadAimSpeed = 50;", "\tpublic bool mDPadTapDelay = true;\n\n\tpublic int mDPadAimSpeed = 50;", "d-pad tap delay field")
+replace_once("ThunderballApp.cs", "\t\tmDPadAimSpeed = Math.Clamp(mDPadAimSpeed, 0, 100);\n", "\t\tmDPadAimSpeed = Math.Clamp(mDPadAimSpeed, 0, 100);\n\t\tRegistryReadBoolean(\"DPadTapDelay\", ref mDPadTapDelay);\n", "read d-pad tap delay")
+replace_once("ThunderballApp.cs", "\tpublic void SetDPadAimSpeed(int theSpeed)", "\tpublic void SetDPadTapDelay(bool theOn)\n\t{\n\t\tmDPadTapDelay = theOn;\n\t\tRegistryWriteBoolean(\"DPadTapDelay\", theOn);\n\t}\n\n\tpublic void SetDPadAimSpeed(int theSpeed)", "set d-pad tap delay")
+replace_once("PortOptionsDialog.cs", "\tpublic ThunderCheckbox mPCPegSizeCheckbox;", "\tpublic ThunderCheckbox mPCPegSizeCheckbox;\n\n\tpublic ThunderCheckbox mDPadDelayCheckbox;", "d-pad delay checkbox field")
+replace_once("PortOptionsDialog.cs", "\t\tAddWidget(mPCPegSizeCheckbox);\n", "\t\tAddWidget(mPCPegSizeCheckbox);\n\t\tmDPadDelayCheckbox = SexyUtil.MakeCheckbox2(18, this, SexyAppBase.Loc(\"D-PAD Tap Delay\"), 0);\n\t\tmDPadDelayCheckbox.mChecked = mApp.mDPadTapDelay;\n\t\tAddWidget(mDPadDelayCheckbox);\n", "d-pad delay checkbox created")
+replace_once("PortOptionsDialog.cs", "\t\tmCheckForUpdatesCheckbox.SetVisible(visible);\n", "\t\tmCheckForUpdatesCheckbox.SetVisible(false);\n\t\tmDPadDelayCheckbox.SetVisible(visible);\n", "check for updates hidden, d-pad delay shown")
+replace_once("PortOptionsDialog.cs", "\t\tmPCPegSizeCheckbox.Layout(4611, mCheckForUpdatesCheckbox, 0, 5, 0, 0);\n", "\t\tmPCPegSizeCheckbox.Resize(num, num2, Sexy.Layout.OPTIONS_CHECKBOX_W, thunderCheckbox.mHeight);\n\t\tmDPadDelayCheckbox.Layout(4611, mPCPegSizeCheckbox, 0, 5, 0, 0);\n", "PC Peg Size top left, d-pad delay below it")
+replace_once("PortOptionsDialog.cs", "mPCPegSizeCheckbox.mY + mPCPegSizeCheckbox.mHeight);", "mDPadDelayCheckbox.mY + mDPadDelayCheckbox.mHeight);", "sliders sit below the left column")
+replace_once("PortOptionsDialog.cs", "\t\tcase 16:\n\t\t\tmApp.SetPCPegSize(@checked);\n\t\t\tbreak;\n", "\t\tcase 16:\n\t\t\tmApp.SetPCPegSize(@checked);\n\t\t\tbreak;\n\t\tcase 18:\n\t\t\tmApp.SetDPadTapDelay(@checked);\n\t\t\tbreak;\n", "d-pad delay toggle handler")
+# character art used by screens that are not the character dialog: load the sheet when they open
+replace_once("ThunderballApp.cs", "\t\tKillDialog(24);\n\t\tUserDialog userDialog = new UserDialog(this);", "\t\tKillDialog(24);\n\t\tLoadCharSelectResources();\n\t\tUserDialog userDialog = new UserDialog(this);", "user dialog needs the character sheet (Hu)")
+replace_once("ThunderballApp.cs", "\t\tCleanupScreens(removeBoard: true, removeMainMenu: false);\n\t\tmMoreGamesScreen = new MoreGamesScreen(this);", "\t\tCleanupScreens(removeBoard: true, removeMainMenu: false);\n\t\tLoadCharSelectResources();\n\t\tmMoreGamesScreen = new MoreGamesScreen(this);", "more games screen needs the character sheet (Waren)")
+replace_once("ThunderballApp.cs", "\t\tCleanupScreens(removeBoard: true, removeMainMenu: false);\n\t\tmCreditsScreen = new CreditsScreen(this);", "\t\tCleanupScreens(removeBoard: true, removeMainMenu: false);\n\t\tLoadCharSelectResources();\n\t\tmCreditsScreen = new CreditsScreen(this);", "credits screen needs the character sheet (Hu)")
+# replay saving: say what happened
+replace_once("Board.cs", "\t\treturn mApp.WriteBytesToFile(theFileName, dataWriter.GetDataPtr(), dataWriter.GetDataLen());\n\t}", "\t\tbool aReplaySaved = mApp.WriteBytesToFile(theFileName, dataWriter.GetDataPtr(), dataWriter.GetDataLen());\n\t\tDebug.Log(DebugType.Error, \"SaveReplayFile \" + theFileName + \": snapshots \" + mReplayWriters.Count + \", bytes \" + dataWriter.GetDataLen() + \", saved \" + aReplaySaved);\n\t\treturn aReplaySaved;\n\t}", "log the result of saving a replay")
+
+# ---- r47: PC Peg Size on by default (a saved choice still wins)
+replace_once("ThunderballApp.cs", "\t\tbool theValue3 = !Main.IsMobile;\n\t\tRegistryReadBoolean(\"PCPegSize\"", "\t\tbool theValue3 = true;\n\t\tRegistryReadBoolean(\"PCPegSize\"", "PC Peg Size defaults to on")
+# ---- r47: renaming a replay rewrote the file without its trailer (PC peg size flags) and as version 87, so it came back as a mobile-size replay; keep the flags and all snapshots
+replace_once("ThunderballApp.cs", "\t\tint theValue;\n\t\tif (dataReader.ReadLong() < 84)", "\t\tint aVersion = dataReader.ReadLong();\n\t\tint theValue;\n\t\tif (aVersion < 84)", "rename keeps the source version")
+replace_once("ThunderballApp.cs", "\t\tdataReader.ReadShort();\n\t\tint num = dataReader.ReadLong();\n\t\tif (!dataReader.CanReadBytes(num))\n\t\t{\n\t\t\treturn false;\n\t\t}\n\t\tDataWriter dataWriter = new DataWriter();\n\t\tdataWriter.OpenMemory();\n\t\tdataWriter.WriteLong(87);\n\t\tdataWriter.WriteWString(theCaption);\n\t\tdataWriter.WriteLong(theValue);\n\t\tdataWriter.WriteShort(1);\n\t\tdataWriter.WriteLong(num);\n\t\tdataWriter.WriteBytes(dataReader.ReadBytesFromMem(num), 0, num);\n",
+_T("""        int aCount = dataReader.ReadShort() & 0xFFFF;
+        List<byte[]> aSnaps = new List<byte[]>();
+        List<int> aLens = new List<int>();
+        for (int aIdx = 0; aIdx < aCount; aIdx++)
+        {
+            int aLen = dataReader.ReadLong();
+            if (!dataReader.CanReadBytes(aLen))
+            {
+                return false;
+            }
+            aSnaps.Add(dataReader.ReadBytesFromMem(aLen));
+            aLens.Add(aLen);
+        }
+        if (aSnaps.Count == 0)
+        {
+            return false;
+        }
+        bool aPCSized = Board.IsPCReplay(theFileName, aVersion);
+        bool aFromPC = aPCSized;
+        if (dataReader.CanReadBytes(12) && dataReader.ReadLong() == 1162298704 && dataReader.ReadLong() >= 1)
+        {
+            int aFlags = dataReader.ReadLong();
+            aPCSized = (aFlags & 1) != 0;
+            aFromPC = (aFlags & 2) != 0;
+        }
+        DataWriter dataWriter = new DataWriter();
+        dataWriter.OpenMemory();
+        dataWriter.WriteLong(87);
+        dataWriter.WriteWString(theCaption);
+        dataWriter.WriteLong(theValue);
+        dataWriter.WriteShort(aSnaps.Count);
+        for (int aIdx = 0; aIdx < aSnaps.Count; aIdx++)
+        {
+            dataWriter.WriteLong(aLens[aIdx]);
+            dataWriter.WriteBytes(aSnaps[aIdx], 0, aLens[aIdx]);
+        }
+        dataWriter.WriteLong(1162298704);
+        dataWriter.WriteLong(1);
+        dataWriter.WriteLong((aPCSized ? 1 : 0) | (aFromPC ? 2 : 0));
+""").replace("\n","\n",1)+"", "rename keeps all snapshots and the PC peg size trailer")
+# ---- r47: the Replays screen opens at once and fills in one file per update instead of reading every .peg first
+replace_once("ReplayThumbnailsWidget.cs", "\tpublic void LoadReplayInfo()", _T("""    public List<string> mPending = new List<string>();
+
+    public bool mUserSelected;
+
+    public void BeginLoadReplayInfo()
+    {
+        mFiles.Clear();
+        mPending.Clear();
+        string aDir = Path.Combine(GlobalStaticVars.gSexyAppBase.applicationStoragePath, SexyUtil.GetDocumentsDir() + "userdata/replays");
+        if (!Directory.Exists(aDir))
+        {
+            return;
+        }
+        string[] aFiles = Directory.GetFiles(aDir, "*.peg*");
+        List<KeyValuePair<long, string>> aSorted = new List<KeyValuePair<long, string>>();
+        for (int aIdx = 0; aIdx < aFiles.Length; aIdx++)
+        {
+            aSorted.Add(new KeyValuePair<long, string>(File.GetLastWriteTimeUtc(aFiles[aIdx]).Ticks, aFiles[aIdx]));
+        }
+        aSorted.Sort((KeyValuePair<long, string> a, KeyValuePair<long, string> b) => b.Key.CompareTo(a.Key));
+        for (int aIdx = 0; aIdx < aSorted.Count; aIdx++)
+        {
+            mPending.Add(Path.GetFileName(aSorted[aIdx].Value));
+        }
+    }
+
+    public void LoadStep()
+    {
+        if (mPending.Count == 0)
+        {
+            return;
+        }
+        string aName = mPending[0];
+        mPending.RemoveAt(0);
+        FileInfo aInfo = new FileInfo();
+        GetReplayDetails(aName, aInfo);
+        int aAt = mFiles.Count;
+        for (int aIdx = 0; aIdx < mFiles.Count; aIdx++)
+        {
+            if (mFiles[aIdx].mTime < aInfo.mTime)
+            {
+                aAt = aIdx;
+                break;
+            }
+        }
+        mFiles.Insert(aAt, aInfo);
+        if (mSelected == -1)
+        {
+            mSelected = 0;
+        }
+        else if (mUserSelected && aAt <= mSelected)
+        {
+            mSelected++;
+        }
+        Resize(0, 0, mWidth, GetPreferredHeight(this));
+        if (mParent is ScrollWidget aScroll)
+        {
+            aScroll.ClientSizeChanged();
+        }
+        MarkDirty();
+    }
+
+    public void LoadReplayInfo()"""), "replay list: incremental loader")
+replace_once("ReplayThumbnailsWidget.cs", "\t\t\t\tmSelected = num;\n", "\t\t\t\tmSelected = num;\n\t\t\t\tmUserSelected = true;\n", "remember that the player picked a row")
+replace_once("ReplayFileDialog.cs", "\t\tmThumbnails.LoadReplayInfo();\n\t\tif (!theFresh)", "\t\tmThumbnails.BeginLoadReplayInfo();\n\t\tmRestorePending = !theFresh;\n\t\tif (false)", "replay dialog opens first and loads the list as it runs")
+replace_once("ReplayFileDialog.cs", "\tpublic override void Dispose()", "\tprivate bool mRestorePending;\n\n\tpublic override void Update()\n\t{\n\t\tbase.Update();\n\t\tmThumbnails.LoadStep();\n\t\tif (mRestorePending && mThumbnails.mPending.Count == 0)\n\t\t{\n\t\t\tmRestorePending = false;\n\t\t\tif (mApp.mReplayListSelected >= 0 && mApp.mReplayListSelected < mThumbnails.mFiles.Count)\n\t\t\t{\n\t\t\t\tmThumbnails.mSelected = mApp.mReplayListSelected;\n\t\t\t}\n\t\t\tmScrollWidget.SetScrollOffset(new CGPoint(0f, mApp.mReplayListScrollY), animated: false);\n\t\t}\n\t}\n\n\tpublic override void Dispose()", "replay dialog feeds the list one file per update")
+
+# ---- r48: swipe-in for the Replays menu, resource group diagnostics
+replace_once("ThunderballApp.cs", "\t\tSexyUtil.PositionDialog(replayFileDialog, SexyUtil.gGutterWidth * 2 + Layout.SCREEN_WIDTH, unused1: false, -1);\n", "\t\tSexyUtil.PositionDialog(replayFileDialog, SexyUtil.gGutterWidth * 2 + Layout.SCREEN_WIDTH, unused1: false, -1);\n\t\treplayFileDialog.DoScroll(1);\n", "replays menu slides in")
+replace_once("ThunderballApp.cs", "\t\tif (!mResourceManager.IsGroupLoaded(theGroup))\n\t\t{\n\t\t\tif (!mResourceManager.LoadResources(theGroup))", "\t\tDebug.Log(DebugType.Info, \"LoadGroup \" + theGroup + \" loaded=\" + mResourceManager.IsGroupLoaded(theGroup));\n\t\tif (!mResourceManager.IsGroupLoaded(theGroup))\n\t\t{\n\t\t\tif (!mResourceManager.LoadResources(theGroup))", "log group loads")
+replace_once("ThunderballApp.cs", "\tprivate void UnloadGroup(string theGroup)\n\t{\n", "\tprivate void UnloadGroup(string theGroup)\n\t{\n\t\tDebug.Log(DebugType.Info, \"UnloadGroup \" + theGroup + \" deferred=\" + mWidgetMover.IsRemovingAny());\n", "log group unloads")
+
+# ---- r48b: replay existence check, horizontal replay menu swipe (incremental quick play loading was removed again: unstable on hardware)
+replace_once("ThunderballApp.cs", "\tpublic bool DoReplaysExist()\n\t{\n\t\tstring path = Path.Combine(applicationStoragePath, SexyUtil.GetDocumentsDir() + \"userdata\", \"replays\");\n\t\tif (Directory.Exists(path))\n\t\t{\n\t\t\treturn Directory.GetFiles(path, \"*.peg*\").Length != 0;\n\t\t}\n\t\treturn false;\n\t}",
+"\tpublic bool DoReplaysExist()\n\t{\n\t\tstring path = Path.Combine(applicationStoragePath, SexyUtil.GetDocumentsDir() + \"userdata/replays\");\n\t\tint aCount = 0;\n\t\tfor (int aTry = 0; aTry < 2 && aCount == 0; aTry++)\n\t\t{\n\t\t\tif (Directory.Exists(path))\n\t\t\t{\n\t\t\t\tstring[] aFiles = Directory.GetFiles(path, \"*\");\n\t\t\t\tfor (int aIdx = 0; aIdx < aFiles.Length; aIdx++)\n\t\t\t\t{\n\t\t\t\t\tif (aFiles[aIdx].ToLower().Contains(\".peg\"))\n\t\t\t\t\t{\n\t\t\t\t\t\taCount++;\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tDebug.Log(DebugType.Info, \"DoReplaysExist path=\" + path + \" count=\" + aCount);\n\t\treturn aCount != 0;\n\t}", "replay existence: one check, retried, logged")
+replace_once("ThunderballApp.cs", "\t\treplayFileDialog.DoScroll(1);\n", "\t\tmWidgetMover.ScrollOn(replayFileDialog, 1);\n\t\tPlaySample(Res.SOUND_DIALOG_MOVE);\n", "replays menu slides in from the right")
+replace_once("ThunderballApp.cs", "\tpublic int mScrollDirection;", "\tpublic int mScrollDirection;\n\n\tpublic int mMainMenuEnterDir = 3;", "main menu enter direction field")
+replace_once("ThunderballApp.cs", "\t\t\tmScrollDirection = 3;\n\t\t\tCheckScrollOff(mLoadingScreen, 1);", "\t\t\tmScrollDirection = mMainMenuEnterDir;\n\t\t\tmMainMenuEnterDir = 3;\n\t\t\tCheckScrollOff(mLoadingScreen, 1);", "main menu enters from the side chosen by the caller")
+replace_once("ReplayFileDialog.cs", "\t\t\tif (flag)\n\t\t\t{\n\t\t\t\tKillDialog();\n\t\t\t}\n\t\t\tif (theId == 1001)\n\t\t\t{\n\t\t\t\tmApp.ShowMainMenu();\n\t\t\t}", "\t\t\tif (theId == 1001)\n\t\t\t{\n\t\t\t\tmApp.KillDialog(mId, removeWidget: false, deleteWidget: false);\n\t\t\t\tmApp.mWidgetMover.ScrollOff(this, 2, removeWhenDone: true);\n\t\t\t\tmApp.PlaySample(Res.SOUND_DIALOG_MOVE);\n\t\t\t\tif (mBoard != null)\n\t\t\t\t{\n\t\t\t\t\tmBoard.mWidgetManager?.SetFocus(mBoard);\n\t\t\t\t\tmBoard.Pause(pause: false);\n\t\t\t\t}\n\t\t\t\tmApp.mMainMenuEnterDir = 2;\n\t\t\t\tmApp.ShowMainMenu();\n\t\t\t}\n\t\t\telse if (flag)\n\t\t\t{\n\t\t\t\tKillDialog();\n\t\t\t}", "Main Menu button: replays menu slides out right, main menu in from the left")
+
+# ---- r48c: a queued (deferred) unload is dropped if a live screen still needs that group when it would run
+replace_once("ThunderballApp.cs", "\t\t\tmResourceManager.DoDeferredDeletes();\n", "\t\t\tPruneDeferredDeletes();\n\t\t\tmResourceManager.DoDeferredDeletes();\n", "prune deferred unloads before they run")
+replace_once("ThunderballApp.cs", "\tpublic void LoadQuickplayResources()\n", "\tprivate void PruneDeferredDeletes()\n\t{\n\t\tHashSet<string> aSet = mResourceManager.mDeferredDeletes;\n\t\tif (aSet.Count == 0)\n\t\t{\n\t\t\treturn;\n\t\t}\n\t\tstring aKept = \"\";\n\t\tif (GetDialog(28) != null || mLevelScreen != null || mTrophyScreen != null)\n\t\t{\n\t\t\tif (aSet.Remove(\"LevelSelect\"))\n\t\t\t{\n\t\t\t\taKept += \" LevelSelect\";\n\t\t\t}\n\t\t}\n\t\tif (mMainMenu != null)\n\t\t{\n\t\t\tstring[] aMenuGroups = new string[5] { \"MainMenuCommon\", \"MainMenuPeggle\", \"MainMenuNights\", \"Sunglow\", \"NightsForeground\" };\n\t\t\tfor (int aIdx = 0; aIdx < aMenuGroups.Length; aIdx++)\n\t\t\t{\n\t\t\t\tif (aSet.Remove(aMenuGroups[aIdx]))\n\t\t\t\t{\n\t\t\t\t\taKept += \" \" + aMenuGroups[aIdx];\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t\tif (mBoard != null)\n\t\t{\n\t\t\tif (aSet.Remove(\"Game\"))\n\t\t\t{\n\t\t\t\taKept += \" Game\";\n\t\t\t}\n\t\t\tif (aSet.Remove(\"CharInGame\"))\n\t\t\t{\n\t\t\t\taKept += \" CharInGame\";\n\t\t\t}\n\t\t}\n\t\tif (aKept.Length > 0)\n\t\t{\n\t\t\tDebug.Log(DebugType.Info, \"kept loaded (still needed):\" + aKept);\n\t\t}\n\t}\n\n\tpublic void LoadQuickplayResources()\n", "deferred unload filter")
+
+# ---- r48d: pill text pulse that lingers at its peak (2.6 s cycle: 1.6 s at the peak, 0.5 s down, 0.5 s back up, no easing at the dimmest point)
+replace_once("MenuNav.cs", "\tpublic static float Pulse => (float)(0.5 + 0.5 * Math.Sin(sTime * Math.PI * 2.0));\n", "\tpublic static float Pulse => (float)(0.5 + 0.5 * Math.Sin(sTime * Math.PI * 2.0));\n\n\tpublic static float TextPulse\n\t{\n\t\tget\n\t\t{\n\t\t\tdouble aPhase = sTime / 2.6;\n\t\t\taPhase -= Math.Floor(aPhase);\n\t\t\tif (aPhase < 0.6153846)\n\t\t\t{\n\t\t\t\treturn 1f;\n\t\t\t}\n\t\t\tif (aPhase < 0.8076923)\n\t\t\t{\n\t\t\t\treturn (float)Math.Cos((aPhase - 0.6153846) / 0.1923077 * Math.PI * 0.5);\n\t\t\t}\n\t\t\treturn (float)Math.Sin((aPhase - 0.8076923) / 0.1923077 * Math.PI * 0.5);\n\t\t}\n\t}\n\n\tpublic static float GlowPulse\n\t{\n\t\tget\n\t\t{\n\t\t\tdouble aPhase = sTime / 2.6;\n\t\t\taPhase -= Math.Floor(aPhase);\n\t\t\tif (aPhase < 0.6153846)\n\t\t\t{\n\t\t\t\treturn (float)(0.5 + 0.5 * Math.Cos(aPhase / 0.6153846 * Math.PI * 2.0));\n\t\t\t}\n\t\t\treturn TextPulse;\n\t\t}\n\t}\n", "text pulse with a linger at the peak")
+
+# ---- r51: floating text images (render targets) were leaked when a saved state was loaded and when a board was disposed
+replace_once("FloatingTextMgr.cs", "\t\ttheSync.SyncLong(ref mLastId);\n\t\ttheSync.SyncList(mTexts,", "\t\ttheSync.SyncLong(ref mLastId);\n\t\tif (theSync.IsReading)\n\t\t{\n\t\t\tClear();\n\t\t}\n\t\ttheSync.SyncList(mTexts,", "loading a saved state frees the old floating text images")
+replace_once("Board.cs", "\t\tmInterfaceMgr?.Dispose();\n\t\tif (mEndLevelDialog.mWidgetManager != null)", "\t\tmInterfaceMgr?.Dispose();\n\t\tmFloatingTextMgr?.Clear();\n\t\tif (mEndLevelDialog.mWidgetManager != null)", "Board.Dispose frees floating text images")
+
+# ---- r51: loading screen. Leaving a replay early parks a lot of GPU frees; the next screen's big sheet upload must not
+# land in the same moments, so a "Loading" dialog waits until every free has happened and the GPU has been quiet.
+_confirm_font = f"Res.{_footer[0]}" if _footer else "null"
+_CONFIRM_DLG = '''using System;
+
+namespace Sexy;
+
+public class ConfirmDialog : ThunderDialog
+{
+	public int mTick;
+
+	public ConfirmDialog()
+		: base(91, isModal: true, "", "", "", 0)
+	{
+		mAlwaysMarkDirty = true;
+	}
+
+	public override int GetPreferredHeight(int theWidth)
+	{
+		return Sexy.Layout.SCREEN_HEIGHT;
+	}
+
+	public override void Update()
+	{
+		base.Update();
+		mTick++;
+		MarkDirty();
+	}
+
+	public override void Draw(Graphics g)
+	{
+		base.Draw(g);
+		Font aFont = @CONFIRMFONT@;
+		if (aFont == null)
+		{
+			aFont = mLinesFont;
+		}
+		int aDots = (mTick / 20) % 4;
+		string aText = "Loading" + ((aDots == 0) ? "" : ((aDots == 1) ? "." : ((aDots == 2) ? ".." : "...")));
+		int aWidth = aFont.StringWidth("Loading...");
+		g.SetFont(aFont);
+		g.SetColor(SexyUtil.MakeColor(16777215));
+		g.DrawString(aText, (mWidth - aWidth) / 2, mHeight / 2 + aFont.GetAscent() / 2);
+	}
+}
+'''.replace("@CONFIRMFONT@", _confirm_font)
+write(os.path.join(os.path.dirname(find("ReplayFileDialog.cs")), "ConfirmDialog.cs"), _CONFIRM_DLG)
+print("applied ConfirmDialog.cs: loading dialog (font " + _confirm_font + ")")
+
+replace_once("ThunderballApp.cs", "\tpublic void DoReplayFileDialog(bool theFirstTime, bool theFresh = false)\n\t{\n\t\tPlayMenuMusic();\n\t\tCleanupScreens(removeBoard: true, removeMainMenu: true);\n\t\tReplayFileDialog replayFileDialog = new ReplayFileDialog(this, theFresh);\n\t\tSexyUtil.PositionDialog(replayFileDialog, SexyUtil.gGutterWidth * 2 + Layout.SCREEN_WIDTH, unused1: false, -1);\n\t\tmWidgetMover.ScrollOn(replayFileDialog, 1);\n\t\tPlaySample(Res.SOUND_DIALOG_MOVE);\n\t\tAddDialog(replayFileDialog.mId, replayFileDialog);\n\t}",
+"""	public ConfirmDialog mConfirmDlg;
+
+	public int mConfirmMode;
+
+	public int mConfirmAge;
+
+	public ConfirmDialog mConfirmFading;
+
+	public bool mConfirmFresh;
+
+	public void DoReplayFileDialog(bool theFirstTime, bool theFresh = false)
+	{
+		if (mConfirmMode == 0 && mBoard != null && mBoard.mIsReplay && NativeHost.ConfirmPresents() > 0)
+		{
+			PlayMenuMusic();
+			BeginConfirm(2, theFresh);
+			return;
+		}
+		PlayMenuMusic();
+		CleanupScreens(removeBoard: true, removeMainMenu: true);
+		BuildReplayFileDialog(theFresh, instant: false);
+	}
+
+	public void BuildReplayFileDialog(bool theFresh, bool instant)
+	{
+		ReplayFileDialog replayFileDialog = new ReplayFileDialog(this, theFresh);
+		SexyUtil.PositionDialog(replayFileDialog, SexyUtil.gGutterWidth * 2 + Layout.SCREEN_WIDTH, unused1: false, -1);
+		if (!instant)
+		{
+			mWidgetMover.ScrollOn(replayFileDialog, 1);
+			PlaySample(Res.SOUND_DIALOG_MOVE);
+		}
+		AddDialog(replayFileDialog.mId, replayFileDialog);
+	}
+
+	public void BeginConfirm(int theMode, bool theFresh)
+	{
+		mConfirmMode = theMode;
+		mConfirmFresh = theFresh;
+		mConfirmAge = 0;
+		mConfirmDlg = new ConfirmDialog();
+		SexyUtil.PositionDialog(mConfirmDlg, SexyUtil.gGutterWidth * 2 + Layout.SCREEN_WIDTH, unused1: false, -1);
+		AddDialog(mConfirmDlg.mId, mConfirmDlg);
+		Debug.Log(DebugType.Info, "confirm: begin mode=" + theMode);
+		CleanupScreens(removeBoard: true, removeMainMenu: true);
+		if (theMode == 1)
+		{
+			EndBonusAdventure();
+		}
+	}
+
+	public void ConfirmTick()
+	{
+		if (mConfirmFading != null)
+		{
+			if (mWidgetMover.GetWidgetData(mConfirmFading, create: false) == null)
+			{
+				mConfirmFading = null;
+			}
+			else
+			{
+				mConfirmFading.mTick++;
+				mConfirmFading.MarkDirty();
+			}
+		}
+		if (mConfirmMode == 0)
+		{
+			return;
+		}
+		mConfirmAge++;
+		bool aReady = mConfirmAge >= 12 && !mWidgetMover.IsRemovingAny() && mResourceManager.mDeferredDeletes.Count == 0 && NativeHost.GpuConfirm(NativeHost.ConfirmPresents());
+		if (!aReady && mConfirmAge < 900)
+		{
+			return;
+		}
+		Debug.Log(DebugType.Info, "confirm: done mode=" + mConfirmMode + " frames=" + mConfirmAge + (aReady ? "" : " (timed out)"));
+		int aMode = mConfirmMode;
+		mConfirmMode = 0;
+		ConfirmDialog aDlg = mConfirmDlg;
+		mConfirmDlg = null;
+		if (aMode == 1)
+		{
+			KillDialog(aDlg.mId, removeWidget: false, deleteWidget: false);
+			mWidgetMover.ScrollOff(aDlg, 2, removeWhenDone: true);
+			mConfirmFading = aDlg;
+			PlaySample(Res.SOUND_DIALOG_MOVE);
+			mMainMenuEnterDir = 2;
+			FinishShowMainMenu();
+		}
+		else
+		{
+			KillDialog(aDlg.mId);
+			BuildReplayFileDialog(mConfirmFresh, instant: true);
+		}
+	}""", "loading screen: replay dialog goes through a confirm wait after an early replay stop")
+
+replace_once("ThunderballApp.cs", "\tpublic void ShowMainMenu()\n\t{\n\t\tmSoundManager.StopAllSounds();",
+"""	public void ShowMainMenu()
+	{
+		if (mConfirmMode == 0 && mBoard != null && mBoard.mIsReplay && mMainMenu == null && NativeHost.ConfirmPresents() > 0)
+		{
+			mSoundManager.StopAllSounds();
+			BeginConfirm(1, false);
+			return;
+		}
+		FinishShowMainMenu();
+	}
+
+	public void FinishShowMainMenu()
+	{
+		mSoundManager.StopAllSounds();""", "loading screen: leaving a replay for the main menu goes through a confirm wait")
+
+replace_once("ThunderballApp.cs", "\t\tmWidgetMover.Update();\n\t\tif (!mWidgetMover.IsRemovingAny())\n", "\t\tmWidgetMover.Update();\n\t\tConfirmTick();\n\t\tif (!mWidgetMover.IsRemovingAny())\n", "loading screen: confirm tick each frame")
+
+
+
+# ---- r51 soak (log f5d5bd8d): GameParticle.Draw made a new SexyTransform2D (40 bytes) for every rotated particle every draw and nothing frees it: 1.59 million
+# of them (62 MB) in 3 minutes of a level, then the next level's Board.png decode ran out of memory and the pegs came up as red squares.
+# DrawImageMatrix copies the matrix values at once, so one shared matrix is enough. (Effect.cs also news one, but r36 already frees it with NativeHost.FreeTransform2D: do NOT share that one, r52 first try crashed at extreme fever.)
+replace_once("GameParticle.cs", "public class GameParticle\n{", "public class GameParticle\n{\n\tprivate static SexyTransform2D sXform = new SexyTransform2D();\n", "GameParticle: shared draw matrix field")
+replace_once("GameParticle.cs", "SexyTransform2D sexyTransform2D = new SexyTransform2D();\n\t\t\t\tif (mOffsetX != 0f || mOffsetY != 0f)", "SexyTransform2D sexyTransform2D = sXform;\n\t\t\t\tsexyTransform2D.LoadIdentity();\n\t\t\t\tif (mOffsetX != 0f || mOffsetY != 0f)", "GameParticle.Draw reuses one matrix instead of leaking one per particle per frame")
+
+
+# ---- r54 soak (log b3c432e7, 2.3 hours): the heap grew 8 -> 152 MB, mostly Brick objects that are never freed: 6042 live Bricks, each with two TriVertex[30] draw
+# buffers = about 56 MB (and Poly/PhysObj parts ~25 MB more). Freeing the whole PhysObj graph needs ownership analysis; the two buffers are used by Brick.cs only
+# (ConfigureBrick/DrawBrick), so they are freed when the board throws its objects away (Board.Clear and Board.Dispose) and DrawBrick skips a brick without buffers.
+replace_once("Brick.cs", "\tpublic override void PegChangedHook(bool isPeg)\n\t{\n\t}",
+"""	public void FreeDrawBuffers()
+	{
+		if (mTexVerts != null)
+		{
+			NativeHost.FreeTriVerts(mTexVerts);
+			mTexVerts = null;
+		}
+		if (mDrawVerts != null)
+		{
+			NativeHost.FreeTriVerts(mDrawVerts);
+			mDrawVerts = null;
+		}
+		mNumVerts = 0;
+	}
+
+	public override void PegChangedHook(bool isPeg)
+	{
+	}""", "Brick.FreeDrawBuffers")
+replace_once("Brick.cs", "\tpublic void DrawBrick(Graphics g, int theIndex)\n\t{\n", "\tpublic void DrawBrick(Graphics g, int theIndex)\n\t{\n\t\tif (mTexVerts == null || mDrawVerts == null)\n\t\t{\n\t\t\treturn;\n\t\t}\n", "Brick.DrawBrick skips a brick whose buffers were freed")
+replace_once("Board.cs", "\t\tDeleteReplays(keepRestorePoint: false);\n\t\tRemoveAllWidgets(doDelete: true, recursive: false);\n\t\tbase.Dispose();",
+"\t\tDeleteReplays(keepRestorePoint: false);\n\t\tFreeBrickBuffers();\n\t\tRemoveAllWidgets(doDelete: true, recursive: false);\n\t\tbase.Dispose();", "Board.Dispose frees the brick draw buffers")
+replace_once("Board.cs", "\t\tmPhysObjs.Clear();\n\t\tmBalls.Clear();\n\t\tmLevelName = \"\";",
+"\t\tFreeBrickBuffers();\n\t\tmPhysObjs.Clear();\n\t\tmBalls.Clear();\n\t\tmLevelName = \"\";", "Board.Clear frees the brick draw buffers")
+replace_once("Board.cs", "\tpublic void CheckIncTip()\n\t{", 
+"""	public void FreeBrickBuffers()
+	{
+		for (int i = 0; i < mPhysObjs.Count; i++)
+		{
+			if (mPhysObjs[i] is Brick brick)
+			{
+				brick.FreeDrawBuffers();
+			}
+		}
+	}
+
+	public void CheckIncTip()
+	{""", "Board.FreeBrickBuffers")
+
+
+# ---- r55 (soak 2d0ffb61): credits ran out of memory. NightsEndingScreen.MakeLights builds a uint[] (about 592 KB) per credit animation, copies it into a texture with
+# CreateImage (SetData copies it) and never frees it: 139 of them = 80 MB, then Peggle Nights credits died with "OUT OF MEMORY allocating 1267552 bytes".
+replace_once("NightsEndingScreen.cs", "\t\t\treturn new ImageLibImage\n\t\t\t{\n\t\t\t\tmWidth = num,\n\t\t\t\tmHeight = num2,\n\t\t\t\tmBits = array\n\t\t\t}.CreateImage();",
+"\t\t\tImage aLights = new ImageLibImage\n\t\t\t{\n\t\t\t\tmWidth = num,\n\t\t\t\tmHeight = num2,\n\t\t\t\tmBits = array\n\t\t\t}.CreateImage();\n\t\t\tNativeHost.FreePixels(array);\n\t\t\treturn aLights;", "NightsEndingScreen.MakeLights frees its pixel array after CreateImage")
+
+# ---- r55: Claude's flippers (flipper power-up in ball play) also fire from L or R, like Cross. L/R still step the aim while no flipper power-up is active.
+replace_once("LogicMgr.cs", "\tpublic bool WantTapsAnywhere()\n\t{", "\tpublic bool FlippersActive()\n\t{\n\t\treturn mState == 2 && mPowerupCount[2][mCurPlayer] >= 1;\n\t}\n\n\tpublic bool WantTapsAnywhere()\n\t{", "LogicMgr.FlippersActive")
+replace_once("Board.cs", "\tprivate bool mPadLeft;\n", "\tprivate bool mPadLeft;\n\n\tprivate bool mPadShoulderFire;\n", "Board: shoulder flipper state")
+replace_once("Board.cs", "\t\tbuttons = thePad.Buttons;\n\t\tButtonState a = buttons.A;\n",
+"""		bool aShoulderNow = (int)thePad.Buttons.LeftShoulder == 1 || (int)thePad.Buttons.RightShoulder == 1;
+		bool aShoulderPressed = PadPressed(thePad.Buttons.LeftShoulder, thePrevPad.Buttons.LeftShoulder) || PadPressed(thePad.Buttons.RightShoulder, thePrevPad.Buttons.RightShoulder);
+		if (aShoulderPressed && !mPadShoulderFire && mPauseCount == 0 && mLogicMgr.FlippersActive())
+		{
+			mPadShoulderFire = true;
+			mLogicMgr.MouseDown(0, 0, 1, fromReplay: false, isAI: false);
+		}
+		else if (mPadShoulderFire && !aShoulderNow)
+		{
+			mPadShoulderFire = false;
+			mLogicMgr.MouseUp(0, 0, 1, isAI: false);
+		}
+		buttons = thePad.Buttons;
+		ButtonState a = buttons.A;
+""", "Board: L/R fire Claude's flippers like Cross")
+replace_once("Board.cs", "\t\tmPadRStickLeft = (mPadRStickRight = false);\n\t\tmPadDPadDir = 0;", "\t\tmPadRStickLeft = (mPadRStickRight = false);\n\t\tif (mPadShoulderFire)\n\t\t{\n\t\t\tmPadShoulderFire = false;\n\t\t\tmLogicMgr.MouseUp(0, 0, 1, isAI: false);\n\t\t}\n\t\tmPadDPadDir = 0;", "Board.ReleasePad releases a held shoulder flipper")
+
+
+# ---- r56: more_games.xml entries with link="" were skipped (the loader needed both image and link). Show the image; a tap on a row with no link does nothing.
+replace_once("MoreGamesScreen.cs", "if (!string.IsNullOrEmpty(value) && !string.IsNullOrEmpty(value2))", "if (!string.IsNullOrEmpty(value))", "More Games: entries without a link still show their image")
+replace_once("MoreGamesScreen.cs", "mListWidget.AddRow(image, GetPortLink(value, value2));", "mListWidget.AddRow(image, GetPortLink(value, value2 ?? \"\"));", "More Games: null link becomes empty")
+replace_once("MoreGamesListWidget.cs", "\t\t\t\tmApp.OpenURL(mGame.mLink);\n\t\t\t\tbreak;", "\t\t\t\tif (!string.IsNullOrEmpty(mGame.mLink))\n\t\t\t\t{\n\t\t\t\t\tmApp.OpenURL(mGame.mLink);\n\t\t\t\t}\n\t\t\t\tbreak;", "More Games: empty link does nothing when tapped")
+
+print(f"\nwork folder: {out_root} ({cs} .cs files). Patches not applied: {failed}")
+sys.exit(1 if failed else 0)
