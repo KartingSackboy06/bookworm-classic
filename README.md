@@ -37,7 +37,7 @@ Credit to [aidrum](https://github.com/aidrum/bookworm-enhanced) for the Bookworm
 | D-PAD | Navigates the letter board or menus. (OR LEFT STICK) |
 | L/R BUTTONS | Cycle through menu pages. |
 
-Current language options include English, Spanish, French, German, Italian, Swedish, or Portuguese.
+Current language options include English, French, Spanish, German, Italian, Swedish, or Portuguese.
 
 ## <ins>Fun Extras for Advanced Users</ins>
 
