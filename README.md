@@ -17,7 +17,7 @@ Credit to [aidrum](https://github.com/aidrum/bookworm-enhanced) for the MonoGame
 - Download BookwormClassic.vpk from the releases page.
 - Install the VPK using VitaShell.
 - Find the BookwormClassic.zip folder on your PC/Mac.
-  - Extracting the .zip folder gives a pre-formatted 'bookworm-clasic' folder.
+  - Extracting the .zip folder gives a pre-formatted 'bookworm-classic' folder.
   - Vita-specific modifications include added button prompt images.
 - Copy the folder to your PS Vita using a FTP or USB transfer into 'ux0:data/'
 - Have fun! The game will play at 60 fps without overclocking.
