@@ -3,7 +3,7 @@ A PlayStation Vita port of Bookworm Classic.
 Not affiliated with PopCap, EA or Sony.
 
 <p align="center">
-  <img height="150" alt="Bookworm-Logo" src="https://github.com/user-attachments/assets/1b43ec7e-9bae-4ba0-941d-a47b1cb4fa20" />
+  <img width="541" height="156" alt="Bookworm-Logo" src="https://github.com/user-attachments/assets/1b43ec7e-9bae-4ba0-941d-a47b1cb4fa20" />
 </p>
 
 Credit to [aidrum](https://github.com/aidrum/bookworm-enhanced) for the Bookworm iOS decompilation ported to MonoGame. This build translates the source code of Bookworm Enhanced to C++ to be natively playable on the PlayStation Vita and adds custom button mapping and how to play adaptations to match these changes. Note that some there are some font and gameplay incompatibility issues with languages other than English for extended Latin characters. Credit to [rinnegatamante](https://github.com/rinnegatamante/vitagl) for vitaGL.
